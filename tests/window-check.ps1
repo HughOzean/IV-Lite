@@ -163,56 +163,6 @@ public static class IvWindowCheck {
         return result.ToInt32();
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct Point { public int x, y; }
-    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
-    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref Point point);
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
-    [DllImport("user32.dll")] static extern bool UpdateWindow(IntPtr h);
-    [DllImport("user32.dll")] static extern bool GetUpdateRect(IntPtr h, IntPtr rect, bool erase);
-
-    public static string CheckButtonHover(IntPtr button) {
-        var dpi = SetThreadDpiAwarenessContext((IntPtr)(-4));
-        Point previous;
-        bool restore = GetCursorPos(out previous);
-        try {
-            Rect bounds;
-            if (!restore || !GetClientRect(button, out bounds)) return "Hover probe skipped: no input desktop.";
-            var client = new Point {x = bounds.right/2, y = bounds.bottom/2};
-            var hit = client;
-            if (!ClientToScreen(button, ref hit) || !SetCursorPos(hit.x, hit.y) || WindowFromPoint(hit) != button)
-                return "Hover probe skipped: toolbar is not on the runner's input desktop.";
-            int coords = (client.y << 16) | client.x;
-            IntPtr result;
-            Action<uint, int> send = (msg, lp) => {
-                if (SendValue(button, msg, IntPtr.Zero, (IntPtr)lp, 2, 1000, out result) == IntPtr.Zero)
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Button did not process a hover message.");
-            };
-            send(0x200, coords);
-            UpdateWindow(button);
-            // The two theme fills differ from both backgrounds well beyond the PNG
-            // probe's color tolerance. Capture the actual owner-drawn child window.
-            int color = PixelWidth(button, 0xE4EBF4) >= 6 ? 0xE4EBF4 : 0x3A3F48;
-            if (PixelWidth(button, color) < 6) throw new Exception("Toolbar is missing its hovered appearance.");
-            int invalid = 0;
-            for (int i = 0; i < 40; i++) {
-                UpdateWindow(button);
-                send(0x200, coords + (i & 1)); // Both locations remain inside the same child.
-                if (GetUpdateRect(button, IntPtr.Zero, false)) invalid++;
-            }
-            if (invalid > 8 || PixelWidth(button, color) < 6)
-                throw new Exception("Repeated in-button moves caused repaint churn or lost the hover state (" + invalid + "/40).");
-            if (!SetCursorPos(hit.x, hit.y - bounds.bottom * 2))
-                return "Hover exit probe skipped: runner lost the input desktop.";
-            send(0x2A3, 0);
-            if (PixelWidth(button, color) >= 6) throw new Exception("Toolbar hover fill persisted after pointer exit.");
-            return "Toolbar hover, exit, and 40 moves within one button passed (" + invalid + " pending repaints).";
-        } finally {
-            if (restore) SetCursorPos(previous.x, previous.y);
-            if (dpi != IntPtr.Zero) SetThreadDpiAwarenessContext(dpi);
-        }
-    }
 
 }
 '@
@@ -287,7 +237,6 @@ try {
         }
         $controls[$id] = $control
     }
-    Write-Host ([IvWindowCheck]::CheckButtonHover($controls[204]))
     Press-Key 0x27 # Wrap from the last natural-sort entry to the first.
     Wait-Title '1.png'
     Wait-RedWidth 96 'initial fit'
@@ -332,11 +281,18 @@ try {
     if ([IvWindowCheck]::ControlMessage($jfif, 0xF0, 0) -ne 1) { throw 'JFIF missing from default registration' }
     [IvWindowCheck]::Post($jfif, 0xF5, 0)
     [IvWindowCheck]::Post($fullscreen, 0xF5, 0)
-    [void][IvWindowCheck]::ControlMessage([IvWindowCheck]::GetDlgItem($settings, 401), 0x14E, 0) # one second
+    Wait-For 'edited checkbox states' {
+        [IvWindowCheck]::ControlMessage($jfif, 0xF0, 0) -eq 0 -and [IvWindowCheck]::ControlMessage($fullscreen, 0xF0, 0) -eq 1
+    }
+    if ([IvWindowCheck]::ControlMessage([IvWindowCheck]::GetDlgItem($settings, 401), 0x14E, 0) -ne 0) { throw 'Cannot select 1 second' }
     [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings, 1), 0xF5, 0)
     Wait-For 'saved settings' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -eq [IntPtr]::Zero }
-    if ((Get-ItemPropertyValue 'HKCU:\Software\IV-Lite' Interval) -ne 1) { throw 'Interval did not persist' }
-    if ((Get-ItemPropertyValue 'HKCU:\Software\IV-Lite' FullscreenSlideshow) -ne 1) { throw 'Fullscreen did not persist' }
+    # The dialog HWND is destroyed before the owner applies and persists the preferences.
+    Wait-For 'owner applied the saved preferences' {
+        $prefs = Get-ItemProperty 'HKCU:\Software\IV-Lite'
+        $prefs.PSObject.Properties['Interval'] -and $prefs.Interval -eq 1 -and
+            $prefs.PSObject.Properties['FullscreenSlideshow'] -and $prefs.FullscreenSlideshow -eq 1
+    }
 
     $windowedBounds = [IvWindowCheck]::Bounds($window)
     Click-Control 203

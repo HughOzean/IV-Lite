@@ -15,6 +15,7 @@
 
 #include "decoder.h"
 #include "settings.h"
+#include "toolbar-hover.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -347,21 +348,6 @@ class Viewer {
         ti.lpszText = const_cast<wchar_t*>(label);
         SendMessageW(tooltip, add ? TTM_ADDTOOLW : TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
     }
-    static LRESULT CALLBACK buttonProc(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-        auto& viewer = *reinterpret_cast<Viewer*>(data);
-        if (msg == WM_ERASEBKGND) return 1;
-        if (msg == WM_MOUSEMOVE && viewer.hoveredButton != child) {
-            auto previous = std::exchange(viewer.hoveredButton, child);
-            if (previous) InvalidateRect(previous, nullptr, FALSE);
-            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, child, 0};
-            TrackMouseEvent(&track);
-            InvalidateRect(child, nullptr, FALSE);
-        } else if (msg == WM_MOUSELEAVE && viewer.hoveredButton == child) {
-            viewer.hoveredButton = nullptr;
-            InvalidateRect(child, nullptr, FALSE);
-        }
-        return DefSubclassProc(child, msg, wp, lp);
-    }
     void createControls() {
         tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, instance, nullptr);
@@ -369,7 +355,7 @@ class Viewer {
         for (size_t i = 0; i < buttons.size(); ++i) {
             buttons[i] = CreateWindowW(L"BUTTON", buttonNames[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 0, 0, 1, 1, window, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(actualButton + i)), instance, nullptr);
-            SetWindowSubclass(buttons[i], buttonProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            SetWindowSubclass(buttons[i], iv::toolbarHover, 1, reinterpret_cast<DWORD_PTR>(&hoveredButton));
             setTip(i, buttonNames[i], true);
         }
     }

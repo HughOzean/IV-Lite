@@ -50,6 +50,7 @@ en.ChooseDefaults=Choose default image formats in Windows Settings
 zh.ChooseDefaults=打开 Windows 默认应用设置，选择由 IV-Lite 打开的图片格式
 
 [Files]
+Source: "..\build\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ViewerExe}"; DestDir: "{app}"; DestName: "IV-Lite.exe"; Flags: ignoreversion
 
 [Icons]
