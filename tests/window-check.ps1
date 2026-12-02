@@ -14,6 +14,7 @@ using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 
 public static class IvWindowCheck {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -55,6 +56,91 @@ public static class IvWindowCheck {
     [StructLayout(LayoutKind.Sequential)]
     struct Rect { public int left, top, right, bottom; }
     [StructLayout(LayoutKind.Sequential)]
+    struct BitmapInfo {
+        public uint size;
+        public int width, height;
+        public ushort planes, bitCount;
+        public uint compression, imageSize;
+        public int xPixelsPerMeter, yPixelsPerMeter;
+        public uint colorsUsed, colorsImportant;
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool GetClientRect(IntPtr h, out Rect rect);
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")]
+    static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("gdi32.dll")]
+    static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")]
+    static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfo info, uint usage,
+        out IntPtr pixels, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")]
+    static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")]
+    static extern bool GdiFlush();
+
+    static bool IsFixtureColor(int pixel, int rgb) {
+        for (int shift = 0; shift <= 16; shift += 8) {
+            if (Math.Abs(((pixel >> shift) & 255) - ((rgb >> shift) & 255)) > 12) return false;
+        }
+        return true;
+    }
+
+    static int RenderedWidth(IntPtr h, int rgb) {
+        // Match the viewer's physical pixels even when the runner uses display scaling.
+        var previousDpi = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        IntPtr dc = IntPtr.Zero, bitmap = IntPtr.Zero, old = IntPtr.Zero;
+        try {
+            Rect r;
+            if (!GetClientRect(h, out r) || r.right < 1 || r.bottom < 1) return 0;
+            dc = CreateCompatibleDC(IntPtr.Zero);
+            var info = new BitmapInfo {
+                size = (uint)Marshal.SizeOf(typeof(BitmapInfo)), width = r.right, height = -r.bottom,
+                planes = 1, bitCount = 32
+            };
+            IntPtr pixels;
+            bitmap = CreateDIBSection(dc, ref info, 0, out pixels, IntPtr.Zero, 0);
+            if (dc == IntPtr.Zero || bitmap == IntPtr.Zero) throw new Exception("Cannot allocate client bitmap.");
+            old = SelectObject(dc, bitmap);
+            if (!PrintWindow(h, dc, 1 /* PW_CLIENTONLY */)) throw new Exception("PrintWindow failed.");
+            GdiFlush();
+
+            // Find the fixture's longest run at the horizontal center, then measure its
+            // width halfway down that run. This is independent of toolbar size and DPI.
+            int longest = 0, midY = 0, run = 0;
+            for (int y = 0; y < r.bottom; y++) {
+                int pixel = Marshal.ReadInt32(pixels, checked((y * r.right + r.right / 2) * 4));
+                run = IsFixtureColor(pixel, rgb) ? run + 1 : 0;
+                if (run > longest) { longest = run; midY = y - run / 2; }
+            }
+            if (longest < 3) return 0;
+            var row = new int[r.right];
+            Marshal.Copy(IntPtr.Add(pixels, checked(midY * r.right * 4)), row, 0, row.Length);
+            int width = 0;
+            for (int x = 0; x < row.Length; x++) if (IsFixtureColor(row[x], rgb)) width++;
+            return width;
+        } finally {
+            if (old != IntPtr.Zero) SelectObject(dc, old);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (dc != IntPtr.Zero) DeleteDC(dc);
+            if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi);
+        }
+    }
+
+    public static int PixelWidth(IntPtr h, int rgb) {
+        // PrintWindow is synchronous. Bound the probe so an unresponsive viewer fails CI.
+        var capture = Task.Run(() => RenderedWidth(h, rgb));
+        if (!capture.Wait(5000)) throw new TimeoutException("Viewer timed out rendering its client area.");
+        return capture.Result;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     struct GuiInfo {
         public uint size, flags;
         public IntPtr active, focus, capture, menuOwner, moveSize, caret;
@@ -87,6 +173,11 @@ function Wait-Title([string] $Name, [int] $TimeoutMs = 10000) {
     $expected = "$Name | IV-Lite"
     Wait-For $expected { [IvWindowCheck]::Text($window) -ceq $expected } $TimeoutMs
 }
+function Wait-RedWidth([int] $Width, [string] $State) {
+    Wait-For "$State (red PNG width $Width pixels)" {
+        [Math]::Abs([IvWindowCheck]::PixelWidth($window, 0xEC2143) - $Width) -le 2
+    }
+}
 function Press-Key([int] $Key) {
     [IvWindowCheck]::Post($window, 0x0100, $Key) # WM_KEYDOWN
     [IvWindowCheck]::Post($window, 0x0101, $Key) # WM_KEYUP
@@ -107,17 +198,21 @@ try {
     Copy-Item (Join-Path $sourceFixtures 'motion.webp') (Join-Path $album '2.webp')
     Copy-Item (Join-Path $sourceFixtures 'still.avif') (Join-Path $album '10.avif')
 
+    Copy-Item (Join-Path $sourceFixtures 'large.jpg') (Join-Path $album '11.jpg')
+
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $app
     $start.WorkingDirectory = $area
     $start.UseShellExecute = $false
-    $start.ArgumentList.Add((Join-Path $album '1.png'))
+    $start.ArgumentList.Add((Join-Path $album '11.jpg'))
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $process = [Diagnostics.Process]::Start($start)
     Wait-For 'main window' { [IvWindowCheck]::Find($process.Id) -ne [IntPtr]::Zero } 15000
     $window = [IvWindowCheck]::Find($process.Id)
-    Wait-Title '1.png'
+    Wait-Title '11.jpg'
     $initialTitleMs = $timer.ElapsedMilliseconds
+    Wait-For 'rendered 8192 x 4096 JPEG preview' { [IvWindowCheck]::PixelWidth($window, 0x4693FD) -gt 100 }
+    $firstFrameMs = $timer.ElapsedMilliseconds
 
     $controls = @{}
     foreach ($id in 201..205) {
@@ -127,7 +222,21 @@ try {
         }
         $controls[$id] = $control
     }
-    Press-Key 0x27 # right
+    Press-Key 0x27 # Wrap from the last natural-sort entry to the first.
+    Wait-Title '1.png'
+    Wait-RedWidth 96 'initial fit'
+    Press-Key 0x26 # Up selects actual size even for a small image.
+    Wait-RedWidth 32 'actual size'
+    Press-Key 0x28
+    Wait-RedWidth 96 'fit restored'
+    Click-Control 201
+    Wait-RedWidth 32 'toolbar actual size'
+    [IvWindowCheck]::Post($window, 0x020A, (2400 -shl 16)) # 20 forward wheel detents
+    Wait-RedWidth 96 'wheel zoom capped at 3x'
+    [IvWindowCheck]::Post($window, 0x020A, (-2400 -shl 16))
+    Wait-RedWidth 96 'wheel zoom clamped at fit'
+
+    Press-Key 0x27
     Wait-Title '2.webp'
     Press-Key 0x27
     Wait-Title '10.avif'
@@ -144,9 +253,6 @@ try {
     Wait-Title '10.avif' 35000 # Longest supported interval is 30 seconds.
     Click-Control 203
     Wait-For 'slideshow play control' { [IvWindowCheck]::Text($controls[203]) -ceq $playLabel }
-    Press-Key 0x26 # actual size
-    Press-Key 0x28 # fit
-    Click-Control 201
 
     if ([Environment]::UserInteractive) {
         Click-Control 205
@@ -158,8 +264,8 @@ try {
     }
 
     $process.Refresh()
-    Write-Host ('Main window with initial filename: {0} ms. Peak working set during UI smoke test: {1:N1} MiB.' -f
-        $initialTitleMs, ($process.PeakWorkingSet64 / 1MB))
+    Write-Host ('Startup to title: {0} ms. Startup to first sampled JPEG preview: {1} ms. Peak working set: {2:N1} MiB.' -f
+        $initialTitleMs, $firstFrameMs, ($process.PeakWorkingSet64 / 1MB))
     [IvWindowCheck]::Post($window, 0x0010, 0) # WM_CLOSE
     if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
         throw 'Viewer did not exit normally after WM_CLOSE.'

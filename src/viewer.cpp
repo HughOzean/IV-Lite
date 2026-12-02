@@ -535,7 +535,7 @@ class Viewer {
         index = ((index + steps) % count + count) % count;
         load((fs::path(directory) / files[static_cast<size_t>(index)]).wstring());
     }
-    void requestTile() {
+    bool requestTile() {
         const RECT view = viewport();
         const double z = zoom(), sampling = std::min(z, 1.0);
         const double cx = shown.sourceWidth * 0.5 - offsetX / z;
@@ -557,23 +557,22 @@ class Viewer {
         if (tile && covers(*tile->area, tile->image.width, tile->image.height)) {
             if (tileRequest && !covers(*tileRequest->area, tileRequest->width, tileRequest->height))
                 tileRequest.reset();
-            return;
+            return true;
         }
-        if (tileRequest && covers(*tileRequest->area, tileRequest->width, tileRequest->height)) return;
+        if (tileRequest && covers(*tileRequest->area, tileRequest->width, tileRequest->height)) return true;
         // Decode a small margin so dragging can move immediately within the tile.
         const auto area = regionFor(1.25);
+        if (uint64_t(area.width)*area.height > 64ULL*1024*1024) return false;
         tileRequest = DecodeJob{path, unsigned(std::max(1.0, std::ceil(area.width*sampling))),
             unsigned(std::max(1.0, std::ceil(area.height*sampling))), false, area};
         decode.submit(*tileRequest);
+        return true;
     }
     void detail() {
         if (!hasImage() || IsIconic(window)) return;
         const double z = std::min(1.0, zoom());
         const bool lacksDetail = shown.width + 1 < z*shown.sourceWidth || shown.height + 1 < z*shown.sourceHeight;
-        if (!animated && regionSupported && lacksDetail && zoom() > fitZoom() * 1.01) {
-            requestTile();
-            return;
-        }
+        if (!animated && regionSupported && lacksDetail && zoom() > fitZoom() * 1.01 && requestTile()) return;
         if (tile || tileRequest) {
             tile.reset();
             tileRequest.reset();
@@ -638,6 +637,8 @@ class Viewer {
             if (result->image.pixels.empty() || !result->error.empty()) {
                 regionSupported = false;
                 detail();
+            } else if (result->image.sourceWidth != shown.sourceWidth || result->image.sourceHeight != shown.sourceHeight) {
+                load(path); // The file changed on disk since its overview was read.
             } else {
                 tile = std::move(*result);
                 RECT view = viewport();
