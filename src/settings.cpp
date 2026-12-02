@@ -83,7 +83,8 @@ LSTATUS registerFormats(DWORD mask) {
     const Entry identity[] = {
         {type, nullptr, L"IV-Lite Image"}, {type + L"\\DefaultIcon", nullptr, icon},
         {type + L"\\shell\\open\\command", nullptr, command},
-        {app, L"FriendlyAppName", L"IV-Lite"}, {app + L"\\shell\\open\\command", nullptr, command},
+        {app, L"FriendlyAppName", L"IV-Lite"}, {app + L"\\DefaultIcon", nullptr, icon},
+        {app + L"\\shell\\open\\command", nullptr, command},
         {capabilities, L"ApplicationName", L"IV-Lite"}, {capabilities, L"ApplicationIcon", icon},
         {capabilities, L"ApplicationDescription", L"IV-Lite 图片查看器"},
         {L"Software\\RegisteredApplications", L"IV-Lite", capabilities}
@@ -113,10 +114,15 @@ LSTATUS registerFormats(DWORD mask) {
 }
 
 void openSystemDefaults(HWND owner) {
-    for (auto uri : {L"ms-settings:defaultapps?registeredAppUser=IV-Lite", L"ms-settings:defaultapps"}) {
-        if (reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) > 32)
-            return;
-    }
+    OSVERSIONINFOEXW minimum{sizeof(minimum)};
+    minimum.dwBuildNumber = 22000;
+    DWORDLONG condition = VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL);
+    auto launch = [&](const wchar_t* uri) {
+        return reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+    };
+    if (VerifyVersionInfoW(&minimum, VER_BUILDNUMBER, condition) &&
+        launch(L"ms-settings:defaultapps?registeredAppUser=IV-Lite")) return;
+    if (launch(L"ms-settings:defaultapps")) return;
     MessageBoxW(owner, L"请打开 Windows“设置 → 应用 → 默认应用”，搜索 IV-Lite 或目标扩展名。",
                 L"Windows 默认应用", MB_OK | MB_ICONINFORMATION);
 }
@@ -159,9 +165,9 @@ class SettingsWindow {
             if (!add(id, L"BUTTON", extensions[i], check)) return false;
             CheckDlgButton(window, id, initialMask & (1u << i) ? BST_CHECKED : BST_UNCHECKED);
         }
-        if (!add(defaultsId, L"BUTTON", L"保存并打开默认应用", WS_TABSTOP | BS_PUSHBUTTON) ||
-            !add(IDOK, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON) ||
-            !add(IDCANCEL, L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON)) return false;
+        if (!add(defaultsId, L"BUTTON", L"保存并打开默认应用", WS_TABSTOP | BS_OWNERDRAW) ||
+            !add(IDOK, L"BUTTON", L"保存", WS_TABSTOP | BS_OWNERDRAW) ||
+            !add(IDCANCEL, L"BUTTON", L"取消", WS_TABSTOP | BS_OWNERDRAW)) return false;
         size_t current = 2;
         for (size_t i = 0; i < intervals.size(); ++i) {
             auto label = std::to_wstring(intervals[i]) + L" 秒";
@@ -273,6 +279,36 @@ class SettingsWindow {
         DestroyWindow(window);
     }
 
+    LRESULT drawButton(const DRAWITEMSTRUCT& di) {
+        const bool primary = di.CtlID == IDOK;
+        const bool pressed = (di.itemState & ODS_SELECTED) != 0;
+        COLORREF face = primary ? (dark ? RGB(120, 181, 255) : RGB(36, 94, 179)) : field;
+        COLORREF ink = primary ? (dark ? RGB(14, 30, 51) : RGB(255, 255, 255)) : text;
+        if (highContrast || pressed) {
+            face = GetSysColor(primary || pressed ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
+            ink = GetSysColor(primary || pressed ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
+        }
+        const int old = SaveDC(di.hDC);
+        auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        SetDCBrushColor(di.hDC, face);
+        FillRect(di.hDC, &di.rcItem, brush);
+        SetDCBrushColor(di.hDC, highContrast ? text : dark ? RGB(100, 109, 123) : RGB(171, 180, 192));
+        FrameRect(di.hDC, &di.rcItem, brush);
+        SetBkMode(di.hDC, TRANSPARENT);
+        SetTextColor(di.hDC, ink);
+        SelectObject(di.hDC, font);
+        wchar_t label[48]{};
+        GetWindowTextW(di.hwndItem, label, 48);
+        RECT bounds = di.rcItem;
+        DrawTextW(di.hDC, label, -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if ((di.itemState & ODS_FOCUS) && !(di.itemState & ODS_NOFOCUSRECT)) {
+            InflateRect(&bounds, -px(3), -px(3));
+            DrawFocusRect(di.hDC, &bounds);
+        }
+        RestoreDC(di.hDC, old);
+        return TRUE;
+    }
+
     LRESULT drawCombo(const DRAWITEMSTRUCT& di) {
         if (di.itemID == static_cast<UINT>(-1)) return TRUE;
         const bool selected = (di.itemState & ODS_SELECTED) != 0;
@@ -280,7 +316,8 @@ class SettingsWindow {
         SetTextColor(di.hDC, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : text);
         SetBkMode(di.hDC, TRANSPARENT);
         wchar_t label[32]{};
-        if (SendMessageW(di.hwndItem, CB_GETLBTEXTLEN, di.itemID, 0) < 32) {
+        const auto length = SendMessageW(di.hwndItem, CB_GETLBTEXTLEN, di.itemID, 0);
+        if (length >= 0 && length < 32) {
             SendMessageW(di.hwndItem, CB_GETLBTEXT, di.itemID, reinterpret_cast<LPARAM>(label));
             RECT r = di.rcItem; r.left += px(6);
             DrawTextW(di.hDC, label, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -328,8 +365,12 @@ class SettingsWindow {
         }
         case WM_MEASUREITEM:
             reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = px(25); return TRUE;
-        case WM_DRAWITEM:
-            return drawCombo(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+        case WM_DRAWITEM: {
+            const auto& item = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+            if (item.CtlType == ODT_BUTTON) return drawButton(item);
+            if (item.CtlType == ODT_COMBOBOX) return drawCombo(item);
+            break;
+        }
         case DM_GETDEFID: return MAKELRESULT(IDOK, DC_HASDEFID);
         case WM_COMMAND:
             if (LOWORD(wp) == themeId && HIWORD(wp) == CBN_SELCHANGE) updateColors();

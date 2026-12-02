@@ -24,8 +24,10 @@ function Install {
 function CheckRegistration($ext, [bool]$enabled) {
     $actual = RegistryValue "$capabilities\FileAssociations" $ext
     if (($enabled -and $actual -ne 'IV-Lite.Image') -or (!$enabled -and $null -ne $actual)) { throw "Unexpected capability for $ext" }
-    $listed = RegistryValue "Software\Classes\$ext\OpenWithProgids" 'IV-Lite.Image'
-    if ($enabled -ne ($null -ne $listed)) { throw "Unexpected Open With registration for $ext" }
+    $sub = $registry.OpenSubKey("Software\Classes\$ext\OpenWithProgids")
+    try { $listed = $null -ne $sub -and $sub.GetValueNames() -contains 'IV-Lite.Image' }
+    finally { if ($sub) { $sub.Dispose() } }
+    if ($enabled -ne $listed) { throw "Unexpected Open With registration for $ext" }
 }
 $initialChoices = @{}
 foreach ($ext in $extensions) {

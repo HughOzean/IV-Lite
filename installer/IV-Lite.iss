@@ -1,4 +1,4 @@
-﻿; Build after compiling the x64 release executable, using Inno Setup 6.5+.
+﻿﻿; Build after compiling the x64 release executable, using Inno Setup 6.5+.
 #ifndef ViewerExe
   #define ViewerExe AddBackslash(SourcePath) + "..\build\Release\IV-Lite.exe"
 #endif
@@ -37,13 +37,15 @@ ChangesAssociations=yes
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
-Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "zh"; MessagesFile: "ChineseSimplified.isl"
 
 [CustomMessages]
 en.ApplicationDescription=View photos and animated images with IV-Lite.
 zh.ApplicationDescription=使用 IV-Lite 浏览照片和动态图。
 en.ImageType=IV-Lite image
 zh.ImageType=IV-Lite 图像
+en.LaunchViewer=Launch IV-Lite
+zh.LaunchViewer=启动 IV-Lite
 en.ChooseDefaults=Choose default image formats in Windows Settings
 zh.ChooseDefaults=打开 Windows 默认应用设置，选择由 IV-Lite 打开的图片格式
 
@@ -77,6 +79,7 @@ Root: HKCU; Subkey: "Software\Classes\{#Extensions[Index]}\OpenWithProgids"; Val
 #for {Index = 0; Index < DimOf(Extensions); Index++} RegisterExtension
 
 [Run]
+Filename: "{app}\IV-Lite.exe"; Description: "{cm:LaunchViewer}"; Flags: postinstall nowait skipifsilent
 Filename: "ms-settings:defaultapps"; Description: "{cm:ChooseDefaults}"; OnlyBelowVersion: 10.0.22000; Flags: shellexec postinstall unchecked nowait skipifsilent
 Filename: "ms-settings:defaultapps?registeredAppUser=IV-Lite"; Description: "{cm:ChooseDefaults}"; MinVersion: 10.0.22000; Flags: shellexec postinstall unchecked nowait skipifsilent
 
