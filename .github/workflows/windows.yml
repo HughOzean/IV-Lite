@@ -29,6 +29,7 @@ jobs:
         with:
           path: vcpkg-cache
           key: windows-2022-x64-static-release-v1-${{ hashFiles('vcpkg.json') }}
+          restore-keys: windows-2022-x64-static-release-v1-
       - name: Prepare native codecs
         shell: pwsh
         run: |
@@ -49,12 +50,18 @@ jobs:
           cmake --build build --config Release --parallel
       - name: Check formats, animation timing, orientation and large-image memory
         run: ctest --test-dir build -C Release --output-on-failure --verbose
-      - name: Test standalone viewer
+      - name: Build and exercise the per-user Windows installer
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item build/Release/IV-Lite.exe,build/THIRD-PARTY-NOTICES.txt dist
-          ./tests/window-check.ps1 -Exe "$PWD/dist/IV-Lite.exe" -Fixtures "$PWD/tests/fixtures"
+          $version = (Get-Item build/Release/IV-Lite.exe).VersionInfo.ProductVersion
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag and binary version differ" }
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (!$iscc) { $iscc = "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe" }
+          & $iscc "/DAppVersion=$version" installer/IV-Lite.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/install-check.ps1 -Setup "$PWD/dist/IV-Lite-Setup.exe" -Fixtures "$PWD/tests/fixtures"
+          Move-Item dist/IV-Lite-Setup.exe dist/IV-Lite.exe
+          Copy-Item build/THIRD-PARTY-NOTICES.txt dist
           $hash = (Get-FileHash dist/IV-Lite.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  IV-Lite.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v4
@@ -83,7 +90,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "IV-Lite $TAG" --notes "Windows 10 / 11 x64 · 下载 IV-Lite.exe 后直接运行。SHA256SUMS.txt 提供文件校验值。" dist/*
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "IV-Lite $TAG" --notes "Windows 10 / 11 x64 · 下载并运行 IV-Lite.exe 安装到当前用户。SHA256SUMS.txt 提供文件校验值。" dist/*
 
   pages:
     needs: release

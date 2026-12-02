@@ -1,10 +1,10 @@
 # IV-Lite
 
-Windows x64 的原生图片查看器。下载单个 EXE 即可运行，WebP 和 AVIF 解码器已内置。适用于 Windows 10（1607 或更新版本）和 Windows 11。
+Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当前用户，再从开始菜单启动，WebP 和 AVIF 解码器已内置。适用于 Windows 10（1607 或更新版本）和 Windows 11。
 
 [下载 IV-Lite](https://hughozean.github.io/IV-Lite/) · [发行版本与 SHA-256 校验值](https://github.com/HughOzean/IV-Lite/releases)
 
-将图片拖入窗口，按 Ctrl+O 选择文件，或从资源管理器的“打开方式”选择 IV-Lite.exe。支持 JPEG、PNG、BMP、TIFF、ICO、GIF、WebP、AVIF，以及 GIF、WebP 和 AVIF 序列动画。
+将图片拖入窗口，按 Ctrl+O 选择文件，或从资源管理器的“打开方式”选择 IV-Lite.exe。支持 JPEG（含 JFIF）、PNG、BMP、TIFF、ICO、GIF、WebP、AVIF，以及 GIF、WebP 和 AVIF 序列动画。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -13,9 +13,11 @@ Windows x64 的原生图片查看器。下载单个 EXE 即可运行，WebP 和 
 | ↑ 或“实际大小” | 100% 显示，拖动可查看其他区域 |
 | ↓ | 等比适应窗口，完整显示图片 |
 | 播放 / 暂停 | 按设定的停留时间切换图片 |
-| 设置 | 选择 1、2、3、5、10 或 30 秒，或切换深色、浅色、跟随系统 |
+| 设置 | 设置停留时间、全屏幻灯片、界面颜色和文件关联 |
 
-打开图片时自动适应窗口。极小图片最多放大到 3 倍，仍有留白时居中显示。设置保存在当前 Windows 用户下，默认停留 3 秒并跟随系统主题。
+打开图片时自动适应窗口。极小图片最多放大到 3 倍，仍有留白时居中显示。设置保存在当前 Windows 用户下，默认停留 3 秒、跟随系统主题，并在窗口内播放幻灯片。勾选「全屏幻灯片」后，播放时使用当前显示器，按 Esc 或空格停止并恢复原窗口。
+
+在设置中勾选需要关联的扩展名，再打开 Windows 默认应用设置，选择 IV-Lite 并确认。可在 Windows 的「已安装的应用」中卸载。
 
 ## 内存与加载
 
@@ -23,13 +25,13 @@ Windows x64 的原生图片查看器。下载单个 EXE 即可运行，WebP 和 
 
 ## 构建
 
-使用 Visual Studio 2022 的 C++ 桌面工具和 Windows SDK、CMake 3.24+，以及清单中固定版本的 vcpkg。在 PowerShell 中运行：
+使用 Visual Studio 2022 的 C++ 桌面工具和 Windows SDK、CMake 3.24+，Inno Setup 6，以及清单中固定版本的 vcpkg。在 PowerShell 中运行：
 
 ```powershell
 cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-release
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
-pwsh -File tests/window-check.ps1 -Exe build/Release/IV-Lite.exe -Fixtures tests/fixtures
+ISCC.exe /DAppVersion=1.1.0 installer/IV-Lite.iss
 ```
 
-GitHub Actions 在 Windows 上构建并测试独立 EXE。版本标签通过测试后，工作流将 EXE、SHA-256 和第三方许可声明上传到 GitHub Releases，并部署下载页。
+GitHub Actions 在 Windows 上构建安装包，实际安装后测试窗口、文件关联注册和卸载。版本标签通过测试后，工作流将安装包（IV-Lite.exe）、SHA-256 和第三方许可声明上传到 GitHub Releases，并部署下载页。

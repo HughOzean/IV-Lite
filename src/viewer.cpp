@@ -14,6 +14,7 @@
 #include <shlwapi.h>
 
 #include "decoder.h"
+#include "settings.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -133,6 +134,49 @@ std::wstring errorText(const char* text) {
     return result;
 }
 
+// One reusable viewport surface, independent of the dimensions of the source photo.
+struct CanvasSurface {
+    HDC dc{};
+    HBITMAP bitmap{};
+    HGDIOBJ original{};
+    SIZE size{};
+    bool valid{};
+    COLORREF background{};
+    double zoom{}, panX{}, panY{};
+
+    void release() {
+        if (original) SelectObject(dc, original);
+        if (bitmap) DeleteObject(bitmap);
+        if (dc) DeleteDC(dc);
+        original = nullptr;
+        bitmap = nullptr;
+        dc = nullptr;
+        valid = false;
+    }
+    ~CanvasSurface() { release(); }
+    bool resize(HDC target, LONG width, LONG height) {
+        if (dc && size.cx == width && size.cy == height) return true;
+        release();
+        if (width <= 0 || height <= 0 || uint64_t(width)*height > 32ULL*1024*1024) return false;
+        size = {width, height};
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits{};
+        dc = CreateCompatibleDC(target);
+        bitmap = CreateDIBSection(target, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (dc && bitmap) original = SelectObject(dc, bitmap);
+        if (original && original != HGDI_ERROR) return true;
+        original = nullptr;
+        release();
+        return false;
+    }
+};
+
 class Viewer {
     HWND window{}, tooltip{};
     std::array<HWND, 5> buttons{};
@@ -142,11 +186,18 @@ class Viewer {
     Theme theme{Theme::system};
     int seconds{3};
     bool dark{}, playing{}, animated{}, dragging{};
+    bool fullscreenSlideshow{}, fullscreen{}, settingsOpen{};
+    WINDOWPLACEMENT beforeFullscreen{sizeof(WINDOWPLACEMENT)};
+    LONG_PTR windowedStyle{};
     Scale scale{Scale::fit};
     double customZoom{1}, offsetX{}, offsetY{};
     POINT dragStart{};
+    HWND hoveredButton{};
+    ULONGLONG nextPanDetail{};
+    CanvasSurface canvas;
     iv::Frame shown;
     std::optional<Decoded> upcoming, tile;
+    std::optional<Bitmap> overviewRaster, tileRaster;
     std::optional<DecodeJob> tileRequest;
     bool regionSupported{};
     ULONGLONG deadline{};
@@ -169,7 +220,7 @@ class Viewer {
     RECT viewport() const {
         RECT r{};
         GetClientRect(window, &r);
-        r.bottom = std::max(1L, r.bottom - px(58));
+        r.bottom = std::max(1L, r.bottom - (fullscreen ? 0 : px(58)));
         return r;
     }
     bool hasImage() const { return !shown.pixels.empty(); }
@@ -295,13 +346,19 @@ class Viewer {
         ti.lpszText = const_cast<wchar_t*>(label);
         SendMessageW(tooltip, add ? TTM_ADDTOOLW : TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
     }
-    static LRESULT CALLBACK buttonProc(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-        if (msg == WM_MOUSEMOVE) {
+    static LRESULT CALLBACK buttonProc(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        auto& viewer = *reinterpret_cast<Viewer*>(data);
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_MOUSEMOVE && viewer.hoveredButton != child) {
+            auto previous = std::exchange(viewer.hoveredButton, child);
+            if (previous) InvalidateRect(previous, nullptr, FALSE);
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, child, 0};
             TrackMouseEvent(&track);
             InvalidateRect(child, nullptr, FALSE);
+        } else if (msg == WM_MOUSELEAVE && viewer.hoveredButton == child) {
+            viewer.hoveredButton = nullptr;
+            InvalidateRect(child, nullptr, FALSE);
         }
-        if (msg == WM_MOUSELEAVE) InvalidateRect(child, nullptr, FALSE);
         return DefSubclassProc(child, msg, wp, lp);
     }
     void createControls() {
@@ -311,21 +368,24 @@ class Viewer {
         for (size_t i = 0; i < buttons.size(); ++i) {
             buttons[i] = CreateWindowW(L"BUTTON", buttonNames[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 0, 0, 1, 1, window, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(actualButton + i)), instance, nullptr);
-            SetWindowSubclass(buttons[i], buttonProc, 1, 0);
+            SetWindowSubclass(buttons[i], buttonProc, 1, reinterpret_cast<DWORD_PTR>(this));
             setTip(i, buttonNames[i], true);
         }
     }
 
     void drawButton(const DRAWITEMSTRUCT& item) const {
-        Graphics g(item.hDC);
+        HDC buffered{};
+        HPAINTBUFFER buffer = BeginBufferedPaint(item.hDC, &item.rcItem, BPBF_TOPDOWNDIB, nullptr, &buffered);
+        drawButtonContent(buffer && buffered ? buffered : item.hDC, item);
+        if (buffer) EndBufferedPaint(buffer, TRUE);
+    }
+    void drawButtonContent(HDC target, const DRAWITEMSTRUCT& item) const {
+        Graphics g(target);
         g.Clear(Color(GetRValue(barColor()), GetGValue(barColor()), GetBValue(barColor())));
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         const float side = float(item.rcItem.right - item.rcItem.left);
         g.ScaleTransform(side / 38.f, side / 38.f);
-        POINT cursor{};
-        GetCursorPos(&cursor);
-        ScreenToClient(item.hwndItem, &cursor);
-        bool hover = PtInRect(&item.rcItem, cursor) != FALSE;
+        const bool hover = hoveredButton == item.hwndItem;
         if (hover || (item.itemState & (ODS_SELECTED | ODS_FOCUS))) {
             COLORREF c = dark ? RGB(58, 63, 72) : RGB(228, 235, 244);
             SolidBrush brush(Color(GetRValue(c), GetGValue(c), GetBValue(c)));
@@ -384,85 +444,157 @@ class Viewer {
         SetDCBrushColor(dc, color);
         FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
-    void drawRaster(Graphics& graphics, iv::Frame& frame, const iv::Region& area, const RECT& view) {
+    void drawRaster(Graphics& graphics, std::optional<Bitmap>& cached, iv::Frame& frame, const iv::Region& area,
+                    const RECT& view, const RECT& dirty) {
         const double z = zoom();
-        const double centerX = (view.right - shown.sourceWidth * z) / 2 + offsetX;
-        const double centerY = (view.bottom - shown.sourceHeight * z) / 2 + offsetY;
-        const double left = centerX + area.x*z, top = centerY + area.y*z;
+        const double left = (view.right - shown.sourceWidth*z) / 2 + offsetX + area.x*z;
+        const double top = (view.bottom - shown.sourceHeight*z) / 2 + offsetY + area.y*z;
         const double w = area.width*z, h = area.height*z;
-        const double x = std::max(0.0, left), y = std::max(0.0, top);
-        const double visibleW = std::min(double(view.right), left+w) - x;
-        const double visibleH = std::min(double(view.bottom), top+h) - y;
+        const double x = std::max(double(dirty.left), left), y = std::max(double(dirty.top), top);
+        const double visibleW = std::min(double(dirty.right), left+w) - x;
+        const double visibleH = std::min(double(dirty.bottom), top+h) - y;
         if (visibleW <= 0 || visibleH <= 0) return;
-        // Work in clipped viewport coordinates even for extreme panoramas.
-        Bitmap bitmap(static_cast<INT>(frame.width), static_cast<INT>(frame.height),
+        if (!cached) cached.emplace(static_cast<INT>(frame.width), static_cast<INT>(frame.height),
             static_cast<INT>(frame.width * 4), PixelFormat32bppPARGB, frame.pixels.data());
         ImageAttributes attrs;
         attrs.SetWrapMode(WrapModeTileFlipXY);
         const double sx = frame.width / w, sy = frame.height / h;
-        graphics.DrawImage(&bitmap, RectF(float(x), float(y), float(visibleW), float(visibleH)),
+        graphics.DrawImage(&*cached, RectF(float(x), float(y), float(visibleW), float(visibleH)),
             float((x-left)*sx), float((y-top)*sy), float(visibleW*sx), float(visibleH*sy), UnitPixel, &attrs);
     }
-    void paint(HDC dc) {
-        RECT r{}, view = viewport();
-        GetClientRect(window, &r);
-        const int old = SaveDC(dc);
-        IntersectClipRect(dc, 0, 0, view.right, view.bottom);
-        // Combine background and transparent image in a single paint to prevent flashing.
-        HDC buffered{};
-        HPAINTBUFFER buffer = BeginBufferedPaint(dc, &view, BPBF_TOPDOWNDIB, nullptr, &buffered);
-        HDC target = buffer && buffered ? buffered : dc;
-        fillRect(target, view, canvasColor());
-        if (hasImage()) {
-            Graphics g(target);
-            g.SetInterpolationMode(InterpolationModeBilinear);
-            g.SetPixelOffsetMode(PixelOffsetModeHalf);
-            drawRaster(g, shown, {0, 0, shown.sourceWidth, shown.sourceHeight}, view);
-            if (tile) {
-                // Replace the preview in this rectangle (including transparent pixels).
-                const auto& area = *tile->area;
-                const double z = zoom();
-                const double x = (view.right - shown.sourceWidth * z) / 2 + offsetX + area.x*z;
-                const double y = (view.bottom - shown.sourceHeight * z) / 2 + offsetY + area.y*z;
-                GraphicsState state = g.Save();
-                g.SetClip(RectF(float(x), float(y), float(area.width*z), float(area.height*z)));
-                SolidBrush background(Color(GetRValue(canvasColor()), GetGValue(canvasColor()), GetBValue(canvasColor())));
-                g.FillRectangle(&background, 0, 0, int(view.right), int(view.bottom));
-                drawRaster(g, tile->image, area, view);
-                g.Restore(state);
-            }
-        } else {
-            SetBkMode(target, TRANSPARENT);
-            const bool empty = path.empty();
-            const int mid = view.bottom / 2;
-            const int iconSize = px(48);
-            if (empty) DrawIconEx(target, (view.right - iconSize) / 2, mid - px(68),
-                reinterpret_cast<HICON>(GetClassLongPtrW(window, GCLP_HICON)), iconSize, iconSize, 0, nullptr, DI_NORMAL);
-            RECT title{px(12), mid - px(11), view.right - px(12), mid + px(22)};
-            SelectObject(target, heading);
-            SetTextColor(target, ink());
-            DrawTextW(target, empty ? L"IV-Lite" : error.empty() ? L"正在打开图片…" : L"无法打开这张图片",
-                      -1, &title, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            RECT hint{px(24), mid + px(30), view.right - px(24), view.bottom};
-            SelectObject(target, font);
-            SetTextColor(target, muted());
-            const wchar_t* description = empty ? L"拖入图片，或双击选择文件" : error.c_str();
-            DrawTextW(target, description, -1, &hint, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    void paintImagePart(HDC dc, const RECT& view, const RECT& dirty) {
+        if (IsRectEmpty(&dirty)) return;
+        fillRect(dc, dirty, canvasColor());
+        Graphics g(dc);
+        g.SetInterpolationMode(InterpolationModeBilinear);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        const iv::Region all{0, 0, shown.sourceWidth, shown.sourceHeight};
+        if (!tile) {
+            drawRaster(g, overviewRaster, shown, all, view, dirty);
+            return;
         }
+        const auto& area = *tile->area;
+        const double z = zoom();
+        const double x = (view.right - shown.sourceWidth*z) / 2 + offsetX + area.x*z;
+        const double y = (view.bottom - shown.sourceHeight*z) / 2 + offsetY + area.y*z;
+        const double w = area.width*z, h = area.height*z;
+        if (x > dirty.left || y > dirty.top || x+w < dirty.right || y+h < dirty.bottom) {
+            // Composite transparent detail directly against the canvas background.
+            const auto state = g.Save();
+            g.SetClip(RectF(float(x), float(y), float(w), float(h)), CombineModeExclude);
+            drawRaster(g, overviewRaster, shown, all, view, dirty);
+            g.Restore(state);
+        }
+        drawRaster(g, tileRaster, tile->image, area, view, dirty);
+    }
+    void paintImage(HDC target, const RECT& view, const RECT& dirty) {
+        if (!canvas.resize(target, view.right, view.bottom)) {
+            paintImagePart(target, view, dirty);
+            return;
+        }
+        const double z = zoom();
+        const double dx = offsetX-canvas.panX, dy = offsetY-canvas.panY;
+        const bool sameImage = canvas.valid && canvas.background == canvasColor() && canvas.zoom == z;
+        const bool canScroll = sameImage && dx == std::trunc(dx) && dy == std::trunc(dy)
+            && std::abs(dx) < view.right && std::abs(dy) < view.bottom;
+        if (!sameImage || dx || dy) {
+            if (canScroll && ScrollDC(canvas.dc, int(dx), int(dy), &view, &view, nullptr, nullptr)) {
+                // Reuse the overlap, then redraw just the two newly visible strips.
+                RECT horizontal = view, vertical = view;
+                if (dy > 0) horizontal.bottom = LONG(dy);
+                else horizontal.top = view.bottom + LONG(dy);
+                paintImagePart(canvas.dc, view, horizontal);
+                if (dx > 0) vertical.right = LONG(dx);
+                else vertical.left = view.right + LONG(dx);
+                if (dy > 0) vertical.top = LONG(dy);
+                else vertical.bottom = view.bottom + LONG(dy);
+                paintImagePart(canvas.dc, view, vertical);
+            } else {
+                paintImagePart(canvas.dc, view, view);
+            }
+            canvas.valid = true;
+            canvas.zoom = z;
+            canvas.panX = offsetX;
+            canvas.panY = offsetY;
+            canvas.background = canvasColor();
+        }
+        BitBlt(target, dirty.left, dirty.top, dirty.right-dirty.left, dirty.bottom-dirty.top,
+            canvas.dc, dirty.left, dirty.top, SRCCOPY);
+    }
+    void paintEmpty(HDC dc, const RECT& view, const RECT& dirty) {
+        HDC buffered{};
+        HPAINTBUFFER buffer = BeginBufferedPaint(dc, &dirty, BPBF_TOPDOWNDIB, nullptr, &buffered);
+        HDC target = buffer && buffered ? buffered : dc;
+        fillRect(target, dirty, canvasColor());
+        SetBkMode(target, TRANSPARENT);
+        const bool empty = path.empty();
+        const int mid = view.bottom / 2;
+        const int iconSize = px(48);
+        if (empty) DrawIconEx(target, (view.right - iconSize) / 2, mid - px(68),
+            reinterpret_cast<HICON>(GetClassLongPtrW(window, GCLP_HICON)), iconSize, iconSize, 0, nullptr, DI_NORMAL);
+        RECT title{px(12), mid - px(11), view.right - px(12), mid + px(22)};
+        SelectObject(target, heading);
+        SetTextColor(target, ink());
+        DrawTextW(target, empty ? L"IV-Lite" : error.empty() ? L"正在打开图片…" : L"无法打开这张图片",
+                  -1, &title, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT hint{px(24), mid + px(30), view.right - px(24), view.bottom};
+        SelectObject(target, font);
+        SetTextColor(target, muted());
+        const wchar_t* description = empty ? L"拖入图片，或双击选择文件" : error.c_str();
+        DrawTextW(target, description, -1, &hint, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
         if (buffer) EndBufferedPaint(buffer, TRUE);
-        RestoreDC(dc, old);
+    }
+    void paint(HDC dc) {
+        RECT r{}, dirty{}, clip{}, view = viewport();
+        GetClientRect(window, &r);
+        if (GetClipBox(dc, &clip) == ERROR) clip = r;
+        if (IntersectRect(&dirty, &view, &clip)) {
+            if (hasImage()) paintImage(dc, view, dirty);
+            else paintEmpty(dc, view, dirty);
+        }
         RECT bar{0, view.bottom, r.right, r.bottom};
-        fillRect(dc, bar, barColor());
-        bar.bottom = bar.top + 1;
-        fillRect(dc, bar, dark ? RGB(54, 58, 65) : RGB(218, 224, 232));
+        if (IntersectRect(&dirty, &bar, &clip)) {
+            fillRect(dc, dirty, barColor());
+            bar.bottom = bar.top + 1;
+            if (IntersectRect(&dirty, &bar, &clip))
+                fillRect(dc, dirty, dark ? RGB(54, 58, 65) : RGB(218, 224, 232));
+        }
     }
 
     void scheduleSlide() {
         KillTimer(window, slideTimer);
-        if (playing) SetTimer(window, slideTimer, seconds * 1000U, nullptr);
+        if (playing && !settingsOpen) SetTimer(window, slideTimer, seconds * 1000U, nullptr);
+    }
+    void updateFullscreen() {
+        const bool enter = playing && fullscreenSlideshow;
+        if (enter == fullscreen) return;
+        if (enter) {
+            MONITORINFO monitor{sizeof(monitor)};
+            if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)
+                || !GetWindowPlacement(window, &beforeFullscreen)) return;
+            windowedStyle = GetWindowLongPtrW(window, GWL_STYLE);
+            fullscreen = true;
+            for (HWND button : buttons) ShowWindow(button, SW_HIDE);
+            SetFocus(window);
+            SetWindowLongPtrW(window, GWL_STYLE,
+                (windowedStyle & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP);
+            const RECT& r = monitor.rcMonitor;
+            SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+            scaleTo(Scale::fit);
+        } else {
+            fullscreen = false;
+            SetWindowLongPtrW(window, GWL_STYLE, windowedStyle);
+            SetWindowPlacement(window, &beforeFullscreen);
+            SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            for (HWND button : buttons) ShowWindow(button, SW_SHOWNA);
+            layout();
+        }
+        InvalidateRect(window, nullptr, FALSE);
     }
     void setPlaying(bool play) {
         playing = play;
+        updateFullscreen();
         setTip(2, playing ? pauseName : buttonNames[2], false);
         InvalidateRect(buttons[2], nullptr, FALSE);
         scheduleSlide();
@@ -485,6 +617,9 @@ class Viewer {
         KillTimer(window, frameTimer);
         KillTimer(window, slideTimer);
         KillTimer(window, detailTimer);
+        overviewRaster.reset();
+        tileRaster.reset();
+        canvas.valid = false;
         shown = {};
         tile.reset();
         tileRequest.reset();
@@ -559,7 +694,9 @@ class Viewer {
                 tileRequest.reset();
             return true;
         }
-        if (tileRequest && covers(*tileRequest->area, tileRequest->width, tileRequest->height)) return true;
+        // Let an in-flight pan request finish. Superseding it on every move can
+        // starve visible detail when a decoder takes longer than one pointer event.
+        if (tileRequest && (dragging || covers(*tileRequest->area, tileRequest->width, tileRequest->height))) return true;
         // Decode a small margin so dragging can move immediately within the tile.
         const auto area = regionFor(1.25);
         if (uint64_t(area.width)*area.height > 64ULL*1024*1024) return false;
@@ -574,6 +711,8 @@ class Viewer {
         const bool lacksDetail = shown.width + 1 < z*shown.sourceWidth || shown.height + 1 < z*shown.sourceHeight;
         if (!animated && regionSupported && lacksDetail && zoom() > fitZoom() * 1.01 && requestTile()) return;
         if (tile || tileRequest) {
+            tileRaster.reset();
+            canvas.valid = false;
             tile.reset();
             tileRequest.reset();
             RECT view = viewport();
@@ -610,6 +749,8 @@ class Viewer {
     }
     void present(Decoded result) {
         const bool first = !hasImage();
+        overviewRaster.reset();
+        canvas.valid = false;
         shown = std::move(result.image);
         animated = result.animated;
         clampPan();
@@ -640,9 +781,12 @@ class Viewer {
             } else if (result->image.sourceWidth != shown.sourceWidth || result->image.sourceHeight != shown.sourceHeight) {
                 load(path); // The file changed on disk since its overview was read.
             } else {
+                tileRaster.reset();
+                canvas.valid = false;
                 tile = std::move(*result);
                 RECT view = viewport();
                 InvalidateRect(window, &view, FALSE);
+                if (dragging) SetTimer(window, detailTimer, 60, nullptr);
             }
             return;
         }
@@ -661,32 +805,22 @@ class Viewer {
             present(std::move(*result));
         }
     }
-    void settingsMenu() {
-        // Standard Win32 menu retains keyboard navigation and accessibility.
-        HMENU menu = CreatePopupMenu(), timing = CreatePopupMenu(), colors = CreatePopupMenu();
-        for (size_t i = 0; i < intervals.size(); ++i) {
-            std::wstring label = std::to_wstring(intervals[i]) + L" 秒";
-            AppendMenuW(timing, MF_STRING | (seconds == intervals[i] ? MF_CHECKED : 0), 301 + i, label.c_str());
-        }
-        constexpr const wchar_t* names[] = {L"跟随系统", L"浅色", L"深色"};
-        for (size_t i = 0; i < 3; ++i)
-            AppendMenuW(colors, MF_STRING | (static_cast<size_t>(theme) == i ? MF_CHECKED : 0), 321 + i, names[i]);
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(timing), L"幻灯片停留时长");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(colors), L"界面颜色");
-        RECT anchor{};
-        GetWindowRect(buttons[4], &anchor);
+    void openSettings() {
+        if (settingsOpen) return;
+        settingsOpen = true;
         KillTimer(window, slideTimer);
-        const int id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_CENTERALIGN,
-            (anchor.left + anchor.right) / 2, anchor.top - px(4), window, nullptr);
-        DestroyMenu(menu);
-        if (id >= 301 && id < 301 + int(intervals.size())) {
-            seconds = intervals[id - 301];
+        iv::Settings values{static_cast<unsigned>(seconds), static_cast<unsigned>(theme), fullscreenSlideshow};
+        if (iv::showSettings(window, values)) {
+            seconds = static_cast<int>(values.intervalSeconds);
+            theme = static_cast<Theme>(values.theme);
+            fullscreenSlideshow = values.fullscreenSlideshow;
             writeSetting(L"Interval", seconds);
-        } else if (id >= 321 && id <= 323) {
-            theme = static_cast<Theme>(id - 321);
             writeSetting(L"Theme", static_cast<DWORD>(theme));
+            writeSetting(L"FullscreenSlideshow", fullscreenSlideshow);
             applyTheme();
+            updateFullscreen();
         }
+        settingsOpen = false;
         scheduleSlide();
     }
     void command(int id) {
@@ -698,7 +832,7 @@ class Viewer {
             else setPlaying(!playing);
             break;
         case nextButton: navigate(1); break;
-        case settingsButton: settingsMenu(); break;
+        case settingsButton: openSettings(); break;
         }
     }
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
@@ -709,6 +843,7 @@ class Viewer {
             theme = savedTheme <= 2 ? static_cast<Theme>(savedTheme) : Theme::system;
             auto savedInterval = static_cast<int>(readSetting(L"Interval", 3));
             seconds = std::find(intervals.begin(), intervals.end(), savedInterval) == intervals.end() ? 3 : savedInterval;
+            fullscreenSlideshow = readSetting(L"FullscreenSlideshow", 0) != 0;
             createControls();
             updateFonts();
             applyTheme();
@@ -758,31 +893,44 @@ class Viewer {
         case WM_LBUTTONDBLCLK:
             if (!hasImage()) openPicker();
             return 0;
-        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDOWN: {
             SetFocus(window);
-            if (hasImage() && GET_Y_LPARAM(lp) < viewport().bottom) {
+            const auto view = viewport();
+            if (hasImage() && GET_Y_LPARAM(lp) < view.bottom
+                && (shown.sourceWidth*zoom() > view.right || shown.sourceHeight*zoom() > view.bottom)) {
                 dragging = true;
                 dragStart = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                nextPanDetail = 0;
                 SetCapture(window);
             }
             return 0;
+        }
         case WM_MOUSEMOVE:
             if (dragging) {
-                POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                const POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                const double previousX = offsetX, previousY = offsetY;
                 offsetX += p.x - dragStart.x;
                 offsetY += p.y - dragStart.y;
                 dragStart = p;
                 clampPan();
-                if (regionSupported && !animated) SetTimer(window, detailTimer, 90, nullptr);
-                RECT r = viewport();
-                InvalidateRect(window, &r, FALSE);
+                if (previousX == offsetX && previousY == offsetY) return 0;
+                RECT view = viewport();
+                InvalidateRect(window, &view, FALSE);
+                if (regionSupported && !animated && GetTickCount64() >= nextPanDetail) {
+                    nextPanDetail = GetTickCount64() + 65;
+                    detail();
+                }
             }
             return 0;
         case WM_LBUTTONUP:
             if (dragging) ReleaseCapture();
-            dragging = false;
             return 0;
-        case WM_CAPTURECHANGED: dragging = false; return 0;
+        case WM_CAPTURECHANGED:
+            if (dragging) {
+                dragging = false;
+                if (regionSupported && !animated) SetTimer(window, detailTimer, 15, nullptr);
+            }
+            return 0;
         case WM_MOUSEWHEEL: {
             if (hasImage()) {
                 const double delta = double(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
@@ -824,7 +972,7 @@ class Viewer {
                 } else deadline = 0;
             } else if (wp == slideTimer) {
                 KillTimer(window, slideTimer);
-                if (playing) navigate(1);
+                if (playing && !settingsOpen) navigate(1);
             } else if (wp == detailTimer) {
                 KillTimer(window, detailTimer);
                 detail();
@@ -857,6 +1005,9 @@ class Viewer {
     bool shortcut(const MSG& msg) {
         if (msg.message != WM_KEYDOWN || (msg.hwnd != window && !IsChild(window, msg.hwnd))) return false;
         switch (msg.wParam) {
+        case VK_ESCAPE: case VK_SPACE:
+            if (fullscreen) { setPlaying(false); return true; }
+            return false;
         case VK_LEFT: navigate(-1); return true;
         case VK_RIGHT: navigate(1); return true;
         case VK_UP: scaleTo(Scale::actual); return true;

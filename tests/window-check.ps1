@@ -29,9 +29,9 @@ public static class IvWindowCheck {
     [DllImport("user32.dll")]
     public static extern IntPtr GetDlgItem(IntPtr window, int id);
 
-    public static IntPtr Find(uint processId) {
+    public static IntPtr Find(uint processId, string className = "IVLiteViewer") {
         IntPtr h = IntPtr.Zero;
-        while ((h = FindWindowEx(IntPtr.Zero, h, "IVLiteViewer", null)) != IntPtr.Zero) {
+        while ((h = FindWindowEx(IntPtr.Zero, h, className, null)) != IntPtr.Zero) {
             uint owner;
             GetWindowThreadProcessId(h, out owner);
             if (owner == processId) return h;
@@ -140,23 +140,29 @@ public static class IvWindowCheck {
         return capture.Result;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    struct GuiInfo {
-        public uint size, flags;
-        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
-        public Rect caretRect;
-    }
     [DllImport("user32.dll")]
-    static extern bool GetGUIThreadInfo(uint threadId, ref GuiInfo info);
-
-    public static bool MenuOpen(IntPtr h) {
-        var info = new GuiInfo();
-        info.size = (uint)Marshal.SizeOf(typeof(GuiInfo));
-        uint pid;
-        uint thread = GetWindowThreadProcessId(h, out pid);
-        return thread != 0 && GetGUIThreadInfo(thread, ref info)
-            && info.menuOwner == h && (info.flags & (4 | 16)) != 0;
+    public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr h, out Rect rect);
+    public static string Bounds(IntPtr h) {
+        Rect r;
+        if (!GetWindowRect(h, out r)) throw new Win32Exception();
+        return $"{r.left},{r.top},{r.right},{r.bottom}";
     }
+    public static void Mouse(IntPtr h, uint msg, int x, int y) {
+        int coordinates = ((y & 65535) << 16) | (x & 65535);
+        if (!PostMessage(h, msg, (IntPtr)(msg == 0x202 ? 0 : 1), (IntPtr)coordinates))
+            throw new Win32Exception();
+    }
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", SetLastError=true)]
+    static extern IntPtr SendValue(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    public static int ControlMessage(IntPtr h, uint msg, int w) {
+        IntPtr result;
+        if (SendValue(h, msg, (IntPtr)w, IntPtr.Zero, 2, 3000, out result) == IntPtr.Zero)
+            throw new Win32Exception();
+        return result.ToInt32();
+    }
+
 }
 '@
 
@@ -191,8 +197,7 @@ $sourceFixtures = (Resolve-Path -LiteralPath $Fixtures).Path
 $area = [IO.Directory]::CreateTempSubdirectory('IV-Lite-check-').FullName
 $process = $null
 try {
-    $app = Join-Path $area 'IV-Lite.exe'
-    Copy-Item -LiteralPath $sourceExe -Destination $app
+    $app = $sourceExe
     $album = (New-Item -ItemType Directory -Path (Join-Path $area 'sample album')).FullName
     Copy-Item (Join-Path $sourceFixtures 'still.png') (Join-Path $album '1.png')
     Copy-Item (Join-Path $sourceFixtures 'motion.webp') (Join-Path $album '2.webp')
@@ -213,6 +218,15 @@ try {
     $initialTitleMs = $timer.ElapsedMilliseconds
     Wait-For 'rendered 8192 x 4096 JPEG preview' { [IvWindowCheck]::PixelWidth($window, 0x4693FD) -gt 100 }
     $firstFrameMs = $timer.ElapsedMilliseconds
+
+    # Follow an off-center 400 px red patch in the 8192 x 4096 fixture during a held drag.
+    Press-Key 0x26
+    [IvWindowCheck]::Mouse($window, 0x201, 100, 100)
+    for ($i = 1; $i -le 40; $i++) {
+        [IvWindowCheck]::Mouse($window, 0x200, (100 - 52*$i), (100 - 24*$i))
+    }
+    Wait-For 'actual-size panning before mouse release' { [IvWindowCheck]::PixelWidth($window, 0xEC2143) -ge 380 }
+    [IvWindowCheck]::Mouse($window, 0x202, -1980, -860)
 
     $controls = @{}
     foreach ($id in 201..205) {
@@ -254,14 +268,39 @@ try {
     Click-Control 203
     Wait-For 'slideshow play control' { [IvWindowCheck]::Text($controls[203]) -ceq $playLabel }
 
-    if ([Environment]::UserInteractive) {
-        Click-Control 205
-        Wait-For 'settings popup' { [IvWindowCheck]::MenuOpen($window) }
-        [IvWindowCheck]::Post($window, 0x001F, 0) # WM_CANCELMODE dismisses without changing saved preferences.
-        Wait-For 'settings popup dismissal' { -not [IvWindowCheck]::MenuOpen($window) }
-    } else {
-        Write-Host 'Settings control found; popup interaction skipped on noninteractive window station.'
+    Click-Control 205
+    Wait-For 'settings window' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -ne [IntPtr]::Zero }
+    $settings = [IvWindowCheck]::Find($process.Id, 'IVLiteSettings')
+    if ([IvWindowCheck]::Text($settings) -ne '设置 | IV-Lite') { throw 'Unexpected settings title' }
+    foreach ($id in @(401,402,403,404) + (420..434)) {
+        if ([IvWindowCheck]::GetDlgItem($settings, $id) -eq [IntPtr]::Zero) { throw "Missing settings control $id" }
     }
+    $fullscreen = [IvWindowCheck]::GetDlgItem($settings, 403)
+    $jfif = [IvWindowCheck]::GetDlgItem($settings, 422)
+    if ([IvWindowCheck]::ControlMessage($jfif, 0xF0, 0) -ne 1) { throw 'JFIF missing from default registration' }
+    [IvWindowCheck]::Post($jfif, 0xF5, 0)
+    [IvWindowCheck]::Post($fullscreen, 0xF5, 0)
+    [void][IvWindowCheck]::ControlMessage([IvWindowCheck]::GetDlgItem($settings, 401), 0x14E, 0) # one second
+    [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings, 1), 0xF5, 0)
+    Wait-For 'saved settings' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -eq [IntPtr]::Zero }
+    if ((Get-ItemPropertyValue 'HKCU:\Software\IV-Lite' Interval) -ne 1) { throw 'Interval did not persist' }
+    if ((Get-ItemPropertyValue 'HKCU:\Software\IV-Lite' FullscreenSlideshow) -ne 1) { throw 'Fullscreen did not persist' }
+
+    $windowedBounds = [IvWindowCheck]::Bounds($window)
+    Click-Control 203
+    Wait-For 'fullscreen without toolbar' { ![IvWindowCheck]::IsWindowVisible($controls[203]) }
+    Wait-Title '11.jpg'
+    Press-Key 0x1B # Esc stops playback and restores the window
+    Wait-For 'windowed playback restored' {
+        [IvWindowCheck]::IsWindowVisible($controls[203]) -and [IvWindowCheck]::Bounds($window) -eq $windowedBounds
+    }
+    Click-Control 205
+    Wait-For 'reopened settings' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -ne [IntPtr]::Zero }
+    $settings = [IvWindowCheck]::Find($process.Id, 'IVLiteSettings')
+    if ([IvWindowCheck]::ControlMessage([IvWindowCheck]::GetDlgItem($settings,422),0xF0,0) -ne 0) { throw 'Unchecked association did not persist' }
+    [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings,422),0xF5,0)
+    [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings,2),0xF5,0) # Cancel must discard edits
+    Wait-For 'settings cancellation' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -eq [IntPtr]::Zero }
 
     $process.Refresh()
     Write-Host ('Startup to title: {0} ms. Startup to first sampled JPEG preview: {1} ms. Peak working set: {2:N1} MiB.' -f
