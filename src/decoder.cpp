@@ -563,12 +563,13 @@ public:
       return false;
     checkAvif(result);
     const avifImage *image = decoder->image;
+    avifDiagnostics diagnostics{};
     avifCropRect crop{0, 0, image->width, image->height};
     if (image->transformFlags & AVIF_TRANSFORM_CLAP) {
       avifCropRect adjusted{};
       if (avifCropRectConvertCleanApertureBox(&adjusted, &image->clap,
                                               image->width, image->height,
-                                              image->yuvFormat, nullptr))
+                                              image->yuvFormat, &diagnostics))
         crop = adjusted;
     }
     const unsigned rotation = (image->transformFlags & AVIF_TRANSFORM_IROT)
@@ -591,7 +592,7 @@ public:
     // to BGRA.
     checkAvif(avifImageSetViewRect(view.get(), image, &crop));
     if (out.w != crop.width || out.h != crop.height)
-      checkAvif(avifImageScale(view.get(), out.w, out.h, nullptr));
+      checkAvif(avifImageScale(view.get(), out.w, out.h, &diagnostics));
     avifRGBImage rgb{};
     avifRGBImageSetDefaults(&rgb, view.get());
     rgb.format = AVIF_RGB_FORMAT_BGRA;

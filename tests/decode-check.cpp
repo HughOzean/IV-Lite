@@ -19,6 +19,7 @@ void expect(bool valid, const char* what) {
 void test(const fs::path& file, unsigned width, unsigned height, unsigned length,
           unsigned viewportWidth, unsigned viewportHeight, bool checkColors = true) {
     const auto start = std::chrono::steady_clock::now();
+    std::cout << "Opening " << file.filename().string() << std::endl;
     auto decoder = iv::Decoder::open(file.wstring(), viewportWidth, viewportHeight);
     expect(decoder->animated() == (length > 1), "wrong animation flag");
     constexpr std::array<unsigned, 3> channels{2, 1, 0}; // red, green, blue in BGRA
@@ -38,7 +39,7 @@ void test(const fs::path& file, unsigned width, unsigned height, unsigned length
     }
     expect(!decoder->next(frame), "unexpected extra frame");
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-    std::cout << file.filename().string() << " -> " << frame.width << " x " << frame.height << ", " << ms << " ms\n";
+    std::cout << file.filename().string() << " -> " << frame.width << " x " << frame.height << ", " << ms << " ms" << std::endl;
 }
 
 void testTile(const fs::path& path, iv::Region area, unsigned sourceWidth, unsigned sourceHeight) {
