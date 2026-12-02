@@ -41,3 +41,60 @@ jobs:
         with:
           path: vcpkg-cache
           key: windows-2022-x64-static-release-v1-${{ hashFiles('vcpkg.json') }}
+      - name: Configure and compile
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=$env:TRIPLET"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+      - name: Check formats, animation timing, orientation and large-image memory
+        run: ctest --test-dir build -C Release --output-on-failure --verbose
+      - name: Test standalone viewer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item build/Release/IV-Lite.exe,build/THIRD-PARTY-NOTICES.txt dist
+          ./tests/window-check.ps1 -Exe "$PWD/dist/IV-Lite.exe" -Fixtures "$PWD/tests/fixtures"
+          $hash = (Get-FileHash dist/IV-Lite.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  IV-Lite.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IV-Lite-windows-x64
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          path: docs/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: IV-Lite-windows-x64
+          path: dist
+      - name: Publish the tested executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "IV-Lite $TAG" --notes "Windows 10 / 11 x64 · 下载 IV-Lite.exe 后直接运行。SHA256SUMS.txt 提供文件校验值。" dist/*
+
+  pages:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy download page
+        id: deployment
+        uses: actions/deploy-pages@v4

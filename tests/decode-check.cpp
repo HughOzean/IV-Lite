@@ -1,0 +1,72 @@
+#include "decoder.h"
+
+#include <windows.h>
+#include <psapi.h>
+
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+
+void expect(bool valid, const char* what) {
+    if (!valid) throw std::runtime_error(what);
+}
+
+void test(const fs::path& file, unsigned width, unsigned height, unsigned length,
+          unsigned viewportWidth, unsigned viewportHeight, bool checkColors = true) {
+    const auto start = std::chrono::steady_clock::now();
+    auto decoder = iv::Decoder::open(file.wstring(), viewportWidth, viewportHeight);
+    expect(decoder->animated() == (length > 1), "wrong animation flag");
+    constexpr std::array<unsigned, 3> channels{2, 1, 0}; // red, green, blue in BGRA
+    constexpr std::array<unsigned, 3> delays{110, 220, 330};
+    iv::Frame frame;
+    for (unsigned n = 0; n < length; ++n) {
+        expect(decoder->next(frame), "missing frame");
+        expect(frame.sourceWidth == width && frame.sourceHeight == height, "wrong oriented source size");
+        expect(frame.width && frame.width <= viewportWidth && frame.height && frame.height <= viewportHeight, "wrong output bounds");
+        expect(frame.pixels.size() == static_cast<size_t>(frame.width) * frame.height * 4, "wrong pixel buffer size");
+        if (checkColors) {
+            const auto* pixel = frame.pixels.data() + (frame.pixels.size() / 8) * 4;
+            expect(pixel[channels[n]] > 150 && pixel[3] == 255, "wrong color or opacity");
+            expect(pixel[(channels[n] + 1) % 3] < 140, "wrong channel order");
+        }
+        if (length > 1) expect(frame.delayMs == delays[n], "wrong frame duration");
+    }
+    expect(!decoder->next(frame), "unexpected extra frame");
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    std::cout << file.filename().string() << " -> " << frame.width << " x " << frame.height << ", " << ms << " ms\n";
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
+    int result = 0;
+    try {
+        const fs::path fixtures(argv[1]);
+        for (const auto* file : {"still.jpeg", "still.png", "still.bmp", "still.tiff", "still.webp", "still.avif"})
+            test(fixtures / file, 32, 16, 1, 24, 24);
+        for (const auto* file : {"motion.gif", "motion.webp", "motion.avif"})
+            test(fixtures / file, 32, 16, 3, 24, 24);
+        test(fixtures / "rotated.jpg", 16, 32, 1, 24, 24);
+        test(fixtures / "large.jpg", 8192, 4096, 1, 640, 320, false);
+        for (const auto* file : {"corrupt.avif", "corrupt.gif", "corrupt.webp"}) {
+            bool rejected = false;
+            try {
+                iv::Frame frame;
+                rejected = !iv::Decoder::open((fixtures/file).wstring(), 640, 480)->next(frame);
+            } catch (const std::exception&) { rejected = true; }
+            expect(rejected, "corrupt input accepted");
+        }
+        PROCESS_MEMORY_COUNTERS memory{};
+        expect(GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)), "could not read working set");
+        std::cout << "Peak test-process working set: " << memory.PeakWorkingSetSize / 1048576 << " MiB\n";
+        expect(memory.PeakWorkingSetSize < 192ull * 1048576, "large JPEG preview exceeded the smoke-test budget");
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        result = 1;
+    }
+    CoUninitialize();
+    return result;
+}

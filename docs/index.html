@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f9">
+  <meta name="description" content="下载 IV-Lite，一款适用于 Windows x64 的轻量图片查看器。浏览同一文件夹中的 JPEG、PNG、WebP、AVIF 和动态图，使用滚轮缩放或播放幻灯片。">
+  <link rel="canonical" href="https://hughozean.github.io/IV-Lite/">
+  <link rel="icon" type="image/png" href="./mark.png">
+  <link rel="stylesheet" href="./style.css">
+  <title>IV-Lite 下载 · Windows 轻量图片查看器</title>
+</head>
+<body>
+  <header class="top wrap">
+    <a class="brand" href="./" aria-label="IV-Lite 首页"><img src="./mark.png" width="32" height="32" alt="">IV-Lite</a>
+    <nav aria-label="项目导航">
+      <a href="https://github.com/HughOzean/IV-Lite/releases">版本记录</a>
+      <a lang="en" href="https://github.com/HughOzean/IV-Lite">GitHub</a>
+    </nav>
+  </header>
+  <main class="wrap">
+    <section class="hero" aria-labelledby="app-name">
+      <div class="intro">
+        <p class="full-name" lang="en">ImageViewer-Lite</p>
+        <h1 id="app-name" lang="en">IV-Lite</h1>
+        <p class="tagline">Windows 轻量图片查看器</p>
+        <p class="summary">从一张照片翻到整个文件夹。用滚轮靠近细节，也可以播放动图和幻灯片。</p>
+        <a class="download" href="https://github.com/HughOzean/IV-Lite/releases/latest/download/IV-Lite.exe">
+          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 16 16" fill="currentColor"><path d="M0 0h7.5v7.5H0zM8.5 0H16v7.5H8.5zM0 8.5h7.5V16H0zM8.5 8.5H16V16H8.5z"/></svg>
+          下载 Windows 版
+        </a>
+        <p class="file-meta" lang="en">IV-Lite.exe <span aria-hidden="true">/</span> x64</p>
+      </div>
+      <figure class="preview">
+        <div class="window">
+          <div class="titlebar" aria-hidden="true">
+            <img src="./mark.png" width="17" height="17" alt=""><span>Blue Marble.jpg | IV-Lite</span>
+            <svg class="window-controls" width="57" height="13" viewBox="0 0 57 13" fill="none" stroke="currentColor"><path d="M1 7h8m14-4h7v7h-7zM47 3l7 7m0-7-7 7"/></svg>
+          </div>
+          <div class="canvas"><img class="earth" src="./blue-marble.webp" alt="从太空拍摄的地球全貌，云层覆盖着非洲大陆和南极洲。" width="680" height="680"></div>
+          <div class="toolbar" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/><path d="M10 9v6"/></svg>
+            <svg viewBox="0 0 24 24"><path d="m14 5-7 7 7 7"/></svg>
+            <svg viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z"/></svg>
+            <svg viewBox="0 0 24 24"><path d="m10 5 7 7-7 7"/></svg>
+            <svg viewBox="0 0 24 24"><path d="m9 3 .7-1h4.6l.7 2 2 .9 2.2-.3 2.1 3.8-1.4 1.8v2.3l1.4 1.9-2.1 3.8-2.2-.3-2 .9-.7 2H9.7l-.7-2-2-.9-2.2.3-2.1-3.8 1.4-1.9v-2.3L2.7 8.7l2.1-3.8 2.2.3 2-.9z"/><circle cx="12" cy="11.7" r="3"/></svg>
+          </div>
+        </div>
+        <figcaption><span>查看器界面示意</span><a href="https://science.nasa.gov/resource/the-blue-marble/">摄影：NASA / Apollo 17</a></figcaption>
+      </figure>
+    </section>
+    <section class="guide" aria-labelledby="guide-title">
+      <div class="guide-text">
+        <h2 id="guide-title">浏览操作</h2>
+        <p>打开图片后，画面默认适应窗口。<br>底部工具栏可播放幻灯片，在设置中调整停留时间和界面颜色。</p>
+      </div>
+      <dl class="keys">
+        <div><dt><kbd aria-label="左方向键">←</kbd><kbd aria-label="右方向键">→</kbd></dt><dd>上一张 / 下一张</dd></div>
+        <div><dt><kbd>滚轮</kbd></dt><dd>缩放，最高 3 倍</dd></div>
+        <div><dt><kbd aria-label="上方向键">↑</kbd></dt><dd>显示实际大小</dd></div>
+        <div><dt><kbd aria-label="下方向键">↓</kbd></dt><dd>适应窗口</dd></div>
+      </dl>
+    </section>
+  </main>
+  <footer class="wrap"><span>支持的格式包括</span><span lang="en">JPEG · PNG · BMP · GIF · WebP · AVIF</span></footer>
+</body>
+</html>
