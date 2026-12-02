@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -105,6 +106,12 @@ struct Mapping {
   Mapping &operator=(const Mapping &) = delete;
 };
 
+bool flipX(unsigned orientation) {
+  return orientation == 2 || orientation == 3 || orientation == 6 || orientation == 7;
+}
+bool flipY(unsigned orientation) {
+  return orientation == 3 || orientation == 4 || orientation == 7 || orientation == 8;
+}
 void orient(Frame &frame, unsigned orientation) {
   if (orientation <= 1 || orientation > 8)
     return;
@@ -114,11 +121,9 @@ void orient(Frame &frame, unsigned orientation) {
   for (unsigned y = 0; y < h; ++y) {
     for (unsigned x = 0; x < w; ++x) {
       unsigned dx = orientation >= 5 ? y : x, dy = orientation >= 5 ? x : y;
-      if (orientation == 2 || orientation == 3 || orientation == 6 ||
-          orientation == 7)
+      if (flipX(orientation))
         dx = out.w - 1 - dx;
-      if (orientation == 3 || orientation == 4 || orientation == 7 ||
-          orientation == 8)
+      if (flipY(orientation))
         dy = out.h - 1 - dy;
       std::memcpy(result.data() + (size_t(dy) * out.w + dx) * 4,
                   frame.pixels.data() + (size_t(y) * w + x) * 4, 4);
@@ -236,8 +241,39 @@ void wicPixels(IWICImagingFactory *factory, IWICBitmapSource *bitmap,
                               static_cast<UINT>(pixels.size()), pixels.data()));
 }
 
+unsigned wicOrientation(IWICMetadataQueryReader *meta) {
+  unsigned value = number(meta, L"/app1/ifd/{ushort=274}", number(meta, L"/ifd/{ushort=274}", 1));
+  return value >= 1 && value <= 8 ? value : 1;
+}
+
+bool canReadWicSource(IWICBitmapFrameDecode *frame, Size source) {
+  // Outside this range a generic codec's full-image workspace could exceed
+  // several GB. A baseline JPEG can instead decode interleaved scanlines.
+  if (uint64_t(source.w) * source.h <= 256ull * 1024 * 1024)
+    return true;
+  ComPtr<IWICJpegFrameDecode> jpeg;
+  WICJpegFrameHeader header{};
+  return SUCCEEDED(frame->QueryInterface(IID_PPV_ARGS(jpeg.GetAddressOf()))) &&
+         SUCCEEDED(jpeg->GetFrameHeader(&header)) && header.ScanType == WICJpegScanTypeInterleaved;
+}
+
+Size thumbnailPreview(IWICImagingFactory *factory, IWICBitmapFrameDecode *frame, Size target, Bytes &pixels) {
+  ComPtr<IWICBitmapSource> thumbnail;
+  require(SUCCEEDED(frame->GetThumbnail(&thumbnail)), "This oversized image has no readable embedded preview.");
+  Size native{};
+  check(thumbnail->GetSize(&native.w, &native.h));
+  require(uint64_t(native.w) * native.h <= 16ull * 1024 * 1024, "Embedded preview exceeds its memory budget.");
+  target = fit(native, target);
+  wicPixels(factory, thumbnail.Get(), target, pixels);
+  return target;
+}
+
 Size wicPreview(IWICImagingFactory *factory, IWICBitmapFrameDecode *frame,
                 Size target, Bytes &pixels) {
+  Size source{};
+  check(frame->GetSize(&source.w, &source.h));
+  if (!canReadWicSource(frame, source))
+    return thumbnailPreview(factory, frame, target, pixels);
   // A codec may need much more scratch space than the requested BGRA surface.
   // Release failed allocations before retrying at a lower resolution.
   for (;;) {
@@ -246,18 +282,18 @@ Size wicPreview(IWICImagingFactory *factory, IWICBitmapFrameDecode *frame,
       return target;
     } catch (const std::bad_alloc &) {
       Bytes{}.swap(pixels);
-      if (std::max(target.w, target.h) <= 512) {
-        ComPtr<IWICBitmapSource> thumbnail;
-        if (FAILED(frame->GetThumbnail(&thumbnail))) throw;
-        Size native{};
-        check(thumbnail->GetSize(&native.w, &native.h));
-        target = fit(native, target);
-        wicPixels(factory, thumbnail.Get(), target, pixels);
-        return target;
-      }
+      if (std::max(target.w, target.h) <= 512)
+        return thumbnailPreview(factory, frame, target, pixels);
       target = {std::max(1u, target.w / 2), std::max(1u, target.h / 2)};
     }
   }
+}
+
+void openWic(const std::wstring &path, ComPtr<IWICImagingFactory> &factory, ComPtr<IWICBitmapDecoder> &decoder) {
+  check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(factory.GetAddressOf())));
+  check(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                           WICDecodeMetadataCacheOnDemand, &decoder));
 }
 
 class WicDecoder final : public Decoder {
@@ -273,12 +309,7 @@ class WicDecoder final : public Decoder {
 
 public:
   WicDecoder(const std::wstring &path, Size goal) : target(goal) {
-    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                           CLSCTX_INPROC_SERVER,
-                           IID_PPV_ARGS(factory.GetAddressOf())));
-    check(factory->CreateDecoderFromFilename(
-        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
-        &decoder));
+    openWic(path, factory, decoder);
     GUID format{};
     check(decoder->GetContainerFormat(&format));
     gif = IsEqualGUID(format, GUID_ContainerFormatGif);
@@ -336,9 +367,7 @@ public:
     ComPtr<IWICMetadataQueryReader> meta;
     frame->GetMetadataQueryReader(&meta);
     if (!gif) {
-      unsigned orientation =
-          number(meta.Get(), L"/app1/ifd/{ushort=274}",
-                 number(meta.Get(), L"/ifd/{ushort=274}", 1));
+      unsigned orientation = wicOrientation(meta.Get());
       Size out =
           fit({w, h}, swapped(target, orientation >= 5 && orientation <= 8));
       out = wicPreview(factory.Get(), frame.Get(), out, f.pixels);
@@ -367,6 +396,7 @@ public:
       previousBackground = fill;
       if (previous.w && previous.h) {
         Bytes patch;
+        require(canReadWicSource(frame.Get(), {w, h}), "GIF frame exceeds its decode budget.");
         wicPixels(factory.Get(), frame.Get(), {previous.w, previous.h}, patch);
         canvas.draw(previous, patch, true);
       }
@@ -581,21 +611,89 @@ public:
     return true;
   }
 };
-} // namespace
-
-std::unique_ptr<Decoder> Decoder::open(const std::wstring &path,
-                                       unsigned targetWidth,
-                                       unsigned targetHeight) {
+std::wstring extension(const std::wstring &path) {
   auto dot = path.find_last_of(L'.');
   std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
   std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) {
     return static_cast<wchar_t>(std::towlower(c));
   });
+  return ext;
+}
+} // namespace
+
+std::unique_ptr<Decoder> Decoder::open(const std::wstring &path,
+                                       unsigned targetWidth,
+                                       unsigned targetHeight) {
+  const auto ext = extension(path);
   const Size target{targetWidth, targetHeight};
   if (ext == L".webp")
     return std::make_unique<WebDecoder>(path, target);
   if (ext == L".avif" || ext == L".avifs")
     return std::make_unique<AvifDecoder>(path, target);
   return std::make_unique<WicDecoder>(path, target);
+}
+
+bool Decoder::region(const std::wstring &path, Region area, unsigned targetWidth,
+                     unsigned targetHeight, Frame &result) {
+  if (!area.width || !area.height || !targetWidth || !targetHeight ||
+      uint64_t(area.width) * area.height > 64ull * 1024 * 1024)
+    return false;
+  try {
+    const auto ext = extension(path);
+    if (ext == L".avif" || ext == L".avifs" || ext == L".webp" || ext == L".gif" || ext == L".ico")
+      return false;
+
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    openWic(path, factory, decoder);
+    GUID format{};
+    check(decoder->GetContainerFormat(&format));
+    if (!IsEqualGUID(format, GUID_ContainerFormatJpeg) && !IsEqualGUID(format, GUID_ContainerFormatPng) &&
+        !IsEqualGUID(format, GUID_ContainerFormatBmp) && !IsEqualGUID(format, GUID_ContainerFormatTiff) &&
+        !IsEqualGUID(format, GUID_ContainerFormatWmp))
+      return false;
+
+    ComPtr<IWICBitmapFrameDecode> bitmap;
+    check(decoder->GetFrame(0, &bitmap));
+    Size native{};
+    check(bitmap->GetSize(&native.w, &native.h));
+    if (std::max(native.w, native.h) > static_cast<unsigned>(INT_MAX) || !canReadWicSource(bitmap.Get(), native))
+      return false;
+
+    ComPtr<IWICMetadataQueryReader> meta;
+    bitmap->GetMetadataQueryReader(&meta);
+    const unsigned orientation = wicOrientation(meta.Get());
+    const bool transpose = orientation >= 5;
+    Size display = swapped(native, transpose);
+    if (area.x > display.w || area.width > display.w - area.x ||
+        area.y > display.h || area.height > display.h - area.y)
+      return false;
+
+    // Invert the display transform on rectangle edges, clip the source and
+    // then apply the same transform as the overview to the small tile.
+    if (flipX(orientation)) area.x = display.w - area.x - area.width;
+    if (flipY(orientation)) area.y = display.h - area.y - area.height;
+    if (transpose) {
+      std::swap(area.x, area.y);
+      std::swap(area.width, area.height);
+    }
+    const WICRect rect{static_cast<INT>(area.x), static_cast<INT>(area.y),
+                       static_cast<INT>(area.width), static_cast<INT>(area.height)};
+    ComPtr<IWICBitmapClipper> clipped;
+    check(factory->CreateBitmapClipper(&clipped));
+    check(clipped->Initialize(bitmap.Get(), &rect));
+    const auto out = fit({area.width, area.height}, swapped({targetWidth, targetHeight}, transpose));
+    Frame tile;
+    wicPixels(factory.Get(), clipped.Get(), out, tile.pixels);
+    tile.width = out.w;
+    tile.height = out.h;
+    tile.sourceWidth = native.w;
+    tile.sourceHeight = native.h;
+    orient(tile, orientation);
+    result = std::move(tile);
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 } // namespace iv

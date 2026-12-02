@@ -1,6 +1,7 @@
 #include "decoder.h"
 
 #include <windows.h>
+#include <objbase.h>
 #include <psapi.h>
 
 #include <array>
@@ -40,6 +41,15 @@ void test(const fs::path& file, unsigned width, unsigned height, unsigned length
     std::cout << file.filename().string() << " -> " << frame.width << " x " << frame.height << ", " << ms << " ms\n";
 }
 
+void testTile(const fs::path& path, iv::Region area, unsigned sourceWidth, unsigned sourceHeight) {
+    iv::Frame frame;
+    expect(iv::Decoder::region(path.wstring(), area, 24, 24, frame), "viewport detail unavailable");
+    expect(frame.sourceWidth == sourceWidth && frame.sourceHeight == sourceHeight, "incorrect oriented tile source");
+    expect(frame.width == 24 && frame.height == 24 && frame.pixels.size() == 24 * 24 * 4, "wrong viewport dimensions");
+    const auto* pixel = frame.pixels.data() + (12 * 24 + 12) * 4;
+    expect(pixel[2] > 180 && pixel[0] < 100 && pixel[3] == 255, "tile selected wrong source coordinates");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
     int result = 0;
@@ -51,6 +61,8 @@ int wmain(int argc, wchar_t** argv) {
             test(fixtures / file, 32, 16, 3, 24, 24);
         test(fixtures / "rotated.jpg", 16, 32, 1, 24, 24);
         test(fixtures / "large.jpg", 8192, 4096, 1, 640, 320, false);
+        testTile(fixtures / "large.jpg", {6016, 2816, 24, 24}, 8192, 4096);
+        testTile(fixtures / "rotated-tile.jpg", {36, 4, 24, 24}, 64, 96);
         for (const auto* file : {"corrupt.avif", "corrupt.gif", "corrupt.webp"}) {
             bool rejected = false;
             try {

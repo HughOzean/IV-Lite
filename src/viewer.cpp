@@ -116,11 +116,13 @@ struct DecodeJob {
     std::wstring path;
     unsigned width{}, height{};
     bool advance{};
+    std::optional<iv::Region> area;
 };
 struct Decoded {
     iv::Frame image;
     bool animated{};
     std::wstring error;
+    std::optional<iv::Region> area;
 };
 std::wstring errorText(const char* text) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
@@ -144,7 +146,9 @@ class Viewer {
     double customZoom{1}, offsetX{}, offsetY{};
     POINT dragStart{};
     iv::Frame shown;
-    std::optional<Decoded> upcoming;
+    std::optional<Decoded> upcoming, tile;
+    std::optional<DecodeJob> tileRequest;
+    bool regionSupported{};
     ULONGLONG deadline{};
     std::wstring path, directory, error;
     std::vector<std::wstring> files;
@@ -199,6 +203,14 @@ class Viewer {
                 Decoded result;
                 try {
                     if (FAILED(hr)) throw std::runtime_error("Cannot initialize the Windows imaging services.");
+                    if (job.area) {
+                        result.area = job.area;
+                        reader.reset();
+                        if (!iv::Decoder::region(job.path, *job.area, job.width, job.height, result.image))
+                            result.image = {};
+                        decode.deliver(ticket, std::move(result), window, frameMessage);
+                        continue;
+                    }
                     if (!job.advance || !reader) {
                         reader.reset();
                         reader = iv::Decoder::open(job.path, job.width, job.height);
@@ -372,9 +384,26 @@ class Viewer {
         SetDCBrushColor(dc, color);
         FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
-    void paint() {
-        PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(window, &ps);
+    void drawRaster(Graphics& graphics, iv::Frame& frame, const iv::Region& area, const RECT& view) {
+        const double z = zoom();
+        const double centerX = (view.right - shown.sourceWidth * z) / 2 + offsetX;
+        const double centerY = (view.bottom - shown.sourceHeight * z) / 2 + offsetY;
+        const double left = centerX + area.x*z, top = centerY + area.y*z;
+        const double w = area.width*z, h = area.height*z;
+        const double x = std::max(0.0, left), y = std::max(0.0, top);
+        const double visibleW = std::min(double(view.right), left+w) - x;
+        const double visibleH = std::min(double(view.bottom), top+h) - y;
+        if (visibleW <= 0 || visibleH <= 0) return;
+        // Work in clipped viewport coordinates even for extreme panoramas.
+        Bitmap bitmap(static_cast<INT>(frame.width), static_cast<INT>(frame.height),
+            static_cast<INT>(frame.width * 4), PixelFormat32bppPARGB, frame.pixels.data());
+        ImageAttributes attrs;
+        attrs.SetWrapMode(WrapModeTileFlipXY);
+        const double sx = frame.width / w, sy = frame.height / h;
+        graphics.DrawImage(&bitmap, RectF(float(x), float(y), float(visibleW), float(visibleH)),
+            float((x-left)*sx), float((y-top)*sy), float(visibleW*sx), float(visibleH*sy), UnitPixel, &attrs);
+    }
+    void paint(HDC dc) {
         RECT r{}, view = viewport();
         GetClientRect(window, &r);
         const int old = SaveDC(dc);
@@ -388,23 +417,19 @@ class Viewer {
             Graphics g(target);
             g.SetInterpolationMode(InterpolationModeBilinear);
             g.SetPixelOffsetMode(PixelOffsetModeHalf);
-            const double z = zoom();
-            const float w = float(shown.sourceWidth * z), h = float(shown.sourceHeight * z);
-            Bitmap bitmap(static_cast<INT>(shown.width), static_cast<INT>(shown.height),
-                static_cast<INT>(shown.width * 4), PixelFormat32bppPARGB, shown.pixels.data());
-            ImageAttributes attrs;
-            attrs.SetWrapMode(WrapModeTileFlipXY);
-            // Clip before scaling. At 300% a panorama can extend hundreds of
-            // thousands of pixels past the window, even with a small decode buffer.
-            const float left = float((view.right - w) / 2 + offsetX);
-            const float top = float((view.bottom - h) / 2 + offsetY);
-            const float x = std::max(0.f, left), y = std::max(0.f, top);
-            const float visibleW = std::min(float(view.right), left + w) - x;
-            const float visibleH = std::min(float(view.bottom), top + h) - y;
-            if (visibleW > 0 && visibleH > 0) {
-                const float sx = shown.width / w, sy = shown.height / h;
-                g.DrawImage(&bitmap, RectF(x, y, visibleW, visibleH), (x-left)*sx, (y-top)*sy,
-                    visibleW*sx, visibleH*sy, UnitPixel, &attrs);
+            drawRaster(g, shown, {0, 0, shown.sourceWidth, shown.sourceHeight}, view);
+            if (tile) {
+                // Replace the preview in this rectangle (including transparent pixels).
+                const auto& area = *tile->area;
+                const double z = zoom();
+                const double x = (view.right - shown.sourceWidth * z) / 2 + offsetX + area.x*z;
+                const double y = (view.bottom - shown.sourceHeight * z) / 2 + offsetY + area.y*z;
+                GraphicsState state = g.Save();
+                g.SetClip(RectF(float(x), float(y), float(area.width*z), float(area.height*z)));
+                SolidBrush background(Color(GetRValue(canvasColor()), GetGValue(canvasColor()), GetBValue(canvasColor())));
+                g.FillRectangle(&background, 0, 0, int(view.right), int(view.bottom));
+                drawRaster(g, tile->image, area, view);
+                g.Restore(state);
             }
         } else {
             SetBkMode(target, TRANSPARENT);
@@ -430,7 +455,6 @@ class Viewer {
         fillRect(dc, bar, barColor());
         bar.bottom = bar.top + 1;
         fillRect(dc, bar, dark ? RGB(54, 58, 65) : RGB(218, 224, 232));
-        EndPaint(window, &ps);
     }
 
     void scheduleSlide() {
@@ -462,6 +486,11 @@ class Viewer {
         KillTimer(window, slideTimer);
         KillTimer(window, detailTimer);
         shown = {};
+        tile.reset();
+        tileRequest.reset();
+        const std::wstring extension = absolute.extension().wstring();
+        regionSupported = _wcsicmp(extension.c_str(), L".gif") && _wcsicmp(extension.c_str(), L".webp")
+            && _wcsicmp(extension.c_str(), L".avif") && _wcsicmp(extension.c_str(), L".avifs");
         upcoming.reset();
         deadline = 0;
         animated = false;
@@ -506,9 +535,51 @@ class Viewer {
         index = ((index + steps) % count + count) % count;
         load((fs::path(directory) / files[static_cast<size_t>(index)]).wstring());
     }
+    void requestTile() {
+        const RECT view = viewport();
+        const double z = zoom(), sampling = std::min(z, 1.0);
+        const double cx = shown.sourceWidth * 0.5 - offsetX / z;
+        const double cy = shown.sourceHeight * 0.5 - offsetY / z;
+        auto regionFor = [&](double margin) {
+            const double halfW = view.right * margin / (2*z), halfH = view.bottom * margin / (2*z);
+            const auto x = unsigned(std::max(0.0, std::floor(cx-halfW)));
+            const auto y = unsigned(std::max(0.0, std::floor(cy-halfH)));
+            const auto right = unsigned(std::min(double(shown.sourceWidth), std::ceil(cx+halfW)));
+            const auto bottom = unsigned(std::min(double(shown.sourceHeight), std::ceil(cy+halfH)));
+            return iv::Region{x, y, right-x, bottom-y};
+        };
+        const auto visible = regionFor(1.0);
+        auto covers = [&](iv::Region area, unsigned rasterW, unsigned rasterH) {
+            return area.x <= visible.x && area.y <= visible.y &&
+                area.x + area.width >= visible.x + visible.width && area.y + area.height >= visible.y + visible.height &&
+                rasterW + 1 >= sampling*area.width && rasterH + 1 >= sampling*area.height;
+        };
+        if (tile && covers(*tile->area, tile->image.width, tile->image.height)) {
+            if (tileRequest && !covers(*tileRequest->area, tileRequest->width, tileRequest->height))
+                tileRequest.reset();
+            return;
+        }
+        if (tileRequest && covers(*tileRequest->area, tileRequest->width, tileRequest->height)) return;
+        // Decode a small margin so dragging can move immediately within the tile.
+        const auto area = regionFor(1.25);
+        tileRequest = DecodeJob{path, unsigned(std::max(1.0, std::ceil(area.width*sampling))),
+            unsigned(std::max(1.0, std::ceil(area.height*sampling))), false, area};
+        decode.submit(*tileRequest);
+    }
     void detail() {
         if (!hasImage() || IsIconic(window)) return;
         const double z = std::min(1.0, zoom());
+        const bool lacksDetail = shown.width + 1 < z*shown.sourceWidth || shown.height + 1 < z*shown.sourceHeight;
+        if (!animated && regionSupported && lacksDetail && zoom() > fitZoom() * 1.01) {
+            requestTile();
+            return;
+        }
+        if (tile || tileRequest) {
+            tile.reset();
+            tileRequest.reset();
+            RECT view = viewport();
+            InvalidateRect(window, &view, FALSE);
+        }
         unsigned width = unsigned(std::clamp(std::ceil(z * shown.sourceWidth), 1.0, 8192.0));
         unsigned height = unsigned(std::clamp(std::ceil(z * shown.sourceHeight), 1.0, 8192.0));
         if (width == request.width && height == request.height) return;
@@ -561,6 +632,19 @@ class Viewer {
     void frameReady() {
         auto result = decode.collect();
         if (!result) return;
+        if (result->area) {
+            if (!tileRequest) return;
+            tileRequest.reset();
+            if (result->image.pixels.empty() || !result->error.empty()) {
+                regionSupported = false;
+                detail();
+            } else {
+                tile = std::move(*result);
+                RECT view = viewport();
+                InvalidateRect(window, &view, FALSE);
+            }
+            return;
+        }
         if (!result->error.empty()) {
             KillTimer(window, frameTimer);
             animated = false;
@@ -632,7 +716,16 @@ class Viewer {
             scannerThread = std::thread(&Viewer::scanLoop, this);
             return 0;
         }
-        case WM_PAINT: paint(); return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(window, &ps);
+            paint(dc);
+            EndPaint(window, &ps);
+            return 0;
+        }
+        case WM_PRINTCLIENT:
+            paint(reinterpret_cast<HDC>(wp));
+            return 0;
         case WM_ERASEBKGND: return 1;
         case WM_DRAWITEM: {
             auto item = reinterpret_cast<DRAWITEMSTRUCT*>(lp);
@@ -679,6 +772,7 @@ class Viewer {
                 offsetY += p.y - dragStart.y;
                 dragStart = p;
                 clampPan();
+                if (regionSupported && !animated) SetTimer(window, detailTimer, 90, nullptr);
                 RECT r = viewport();
                 InvalidateRect(window, &r, FALSE);
             }

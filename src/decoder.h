@@ -5,6 +5,10 @@
 #include <vector>
 
 namespace iv {
+struct Region {
+  unsigned x{}, y{}, width{}, height{}; // Coordinates after EXIF orientation.
+};
+
 struct Frame {
   unsigned width{}, height{}; // Decoded pixels, top down, premultiplied BGRA.
   unsigned sourceWidth{},
@@ -20,6 +24,10 @@ public:
   virtual ~Decoder() = default;
   static std::unique_ptr<Decoder>
   open(const std::wstring &path, unsigned targetWidth, unsigned targetHeight);
+  // Read a detail tile on a COM-initialized worker. A false result leaves the
+  // caller's preview intact if the codec cannot supply this region.
+  static bool region(const std::wstring &path, Region area, unsigned targetWidth,
+                     unsigned targetHeight, Frame &result);
   virtual bool next(Frame &frame) = 0;
   virtual bool animated() const noexcept = 0;
 };
