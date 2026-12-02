@@ -1,0 +1,43 @@
+name: Windows build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+      TRIPLET: x64-windows-static-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: d7174ea7ca8398c3aa270ce7d8e48470913fd71b
+          path: vcpkg
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: vcpkg-cache
+          key: windows-2022-x64-static-release-v1-${{ hashFiles('vcpkg.json') }}
+      - name: Prepare native codecs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:VCPKG_DEFAULT_BINARY_CACHE -Force | Out-Null
+          & ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./vcpkg/vcpkg.exe install --triplet $env:TRIPLET --x-install-root=build/vcpkg_installed
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: vcpkg-cache
+          key: windows-2022-x64-static-release-v1-${{ hashFiles('vcpkg.json') }}
