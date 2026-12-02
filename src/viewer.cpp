@@ -199,6 +199,7 @@ class Viewer {
     std::optional<Decoded> upcoming, tile;
     std::optional<Bitmap> overviewRaster, tileRaster;
     std::optional<DecodeJob> tileRequest;
+    unsigned tileTargetWidth{}, tileTargetHeight{};
     bool regionSupported{};
     ULONGLONG deadline{};
     std::wstring path, directory, error;
@@ -689,7 +690,9 @@ class Viewer {
                 area.x + area.width >= visible.x + visible.width && area.y + area.height >= visible.y + visible.height &&
                 rasterW + 1 >= sampling*area.width && rasterH + 1 >= sampling*area.height;
         };
-        if (tile && covers(*tile->area, tile->image.width, tile->image.height)) {
+        // Remember the requested density: low-memory devices can return a smaller
+        // tile, and retrying the same rectangle cannot produce additional detail.
+        if (tile && covers(*tile->area, tileTargetWidth, tileTargetHeight)) {
             if (tileRequest && !covers(*tileRequest->area, tileRequest->width, tileRequest->height))
                 tileRequest.reset();
             return true;
@@ -774,6 +777,8 @@ class Viewer {
         if (!result) return;
         if (result->area) {
             if (!tileRequest) return;
+            tileTargetWidth = tileRequest->width;
+            tileTargetHeight = tileRequest->height;
             tileRequest.reset();
             if (result->image.pixels.empty() || !result->error.empty()) {
                 regionSupported = false;

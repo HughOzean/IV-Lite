@@ -1,4 +1,4 @@
-﻿﻿; Build after compiling the x64 release executable, using Inno Setup 6.5+.
+﻿; Build after compiling the x64 release executable, using Inno Setup 6.5+.
 #ifndef ViewerExe
   #define ViewerExe AddBackslash(SourcePath) + "..\build\Release\IV-Lite.exe"
 #endif
