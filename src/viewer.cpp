@@ -25,7 +25,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -261,7 +260,6 @@ class Viewer {
     void decodeLoop() {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
-            constexpr unsigned native = std::numeric_limits<unsigned>::max();
             std::unique_ptr<iv::Decoder> reader;
             DecodeJob job;
             uint64_t ticket{};
@@ -279,18 +277,12 @@ class Viewer {
                     }
                     if (!job.advance || !reader) {
                         reader.reset();
-                        reader = iv::Decoder::open(job.path, job.width, job.height);
-                        if (reader->animated()) {
-                            // Frame count is available before decoding. Keep one bounded native
-                            // resolution throughout playback so a wheel event never seeks to frame 1.
-                            reader.reset();
-                            reader = iv::Decoder::open(job.path, native, native);
-                        }
+                        reader = iv::Decoder::open(job.path, job.width, job.height, true);
                     }
                     if (!reader->next(result.image)) {
                         if (!job.advance) throw std::runtime_error("The image has no readable frames.");
                         reader.reset();
-                        reader = iv::Decoder::open(job.path, native, native);
+                        reader = iv::Decoder::open(job.path, job.width, job.height, true);
                         if (!reader->next(result.image)) throw std::runtime_error("Empty animation.");
                     }
                     result.animated = reader->animated();

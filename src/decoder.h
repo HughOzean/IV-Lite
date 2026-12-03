@@ -23,7 +23,8 @@ class Decoder {
 public:
   virtual ~Decoder() = default;
   static std::unique_ptr<Decoder>
-  open(const std::wstring &path, unsigned targetWidth, unsigned targetHeight);
+  open(const std::wstring &path, unsigned targetWidth, unsigned targetHeight,
+       bool nativeAnimation = false);
   // Read a detail tile on a COM-initialized worker. A false result leaves the
   // caller's preview intact if the codec cannot supply this region.
   static bool region(const std::wstring &path, Region area, unsigned targetWidth,

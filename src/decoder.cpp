@@ -28,6 +28,9 @@ using Bytes = std::vector<unsigned char>;
 struct Size {
   unsigned w, h;
 };
+// fit() continues to enforce allocation and dimension limits for native animations.
+constexpr Size nativeTarget{std::numeric_limits<unsigned>::max(),
+                            std::numeric_limits<unsigned>::max()};
 struct Rect {
   unsigned x, y, w, h;
 };
@@ -308,7 +311,7 @@ class WicDecoder final : public Decoder {
   bool gif = false, icon = false;
 
 public:
-  WicDecoder(const std::wstring &path, Size goal) : target(goal) {
+  WicDecoder(const std::wstring &path, Size goal, bool nativeAnimation) : target(goal) {
     openWic(path, factory, decoder);
     GUID format{};
     check(decoder->GetContainerFormat(&format));
@@ -323,7 +326,7 @@ public:
       check(decoder->GetMetadataQueryReader(&meta));
       canvas.init({number(meta.Get(), L"/logscrdesc/Width"),
                    number(meta.Get(), L"/logscrdesc/Height")},
-                  target);
+                  nativeAnimation && count > 1 ? nativeTarget : target);
       if (number(meta.Get(), L"/logscrdesc/GlobalColorTableFlag")) {
         ComPtr<IWICPalette> palette;
         WICColor colors[256]{};
@@ -478,7 +481,7 @@ class WebDecoder final : public Decoder {
   bool clearPrevious = false;
 
 public:
-  WebDecoder(const std::wstring &path, Size target) : file(path) {
+  WebDecoder(const std::wstring &path, Size target, bool nativeAnimation) : file(path) {
     WebPData data{file.data, file.size};
     demux.reset(WebPDemux(&data));
     require(demux != nullptr, "Invalid WebP container.");
@@ -493,7 +496,7 @@ public:
               WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_HEIGHT)};
     target = swapped(target, orientation >= 5);
     if (WebPDemuxGetI(demux.get(), WEBP_FF_FORMAT_FLAGS) & ANIMATION_FLAG) {
-      canvas.init(source, target);
+      canvas.init(source, nativeAnimation && count > 1 ? nativeTarget : target);
       out = canvas.output;
     } else
       out = fit(source, target);
@@ -544,7 +547,7 @@ class AvifDecoder final : public Decoder {
       avifDecoderCreate(), &avifDecoderDestroy};
 
 public:
-  AvifDecoder(const std::wstring &path, Size goal) : file(path), target(goal) {
+  AvifDecoder(const std::wstring &path, Size goal, bool nativeAnimation) : file(path), target(goal) {
     require(decoder != nullptr, "Could not initialize AVIF decoder.");
     decoder->maxThreads = 2;
     decoder->ignoreExif = AVIF_TRUE;
@@ -555,6 +558,7 @@ public:
     decoder->imageCountLimit = 100000;
     checkAvif(avifDecoderSetIOMemory(decoder.get(), file.data, file.size));
     checkAvif(avifDecoderParse(decoder.get()));
+    if (nativeAnimation && decoder->imageCount > 1) target = nativeTarget;
   }
   bool animated() const noexcept override { return decoder->imageCount > 1; }
   bool next(Frame &f) override {
@@ -624,14 +628,14 @@ std::wstring extension(const std::wstring &path) {
 
 std::unique_ptr<Decoder> Decoder::open(const std::wstring &path,
                                        unsigned targetWidth,
-                                       unsigned targetHeight) {
+                                       unsigned targetHeight, bool nativeAnimation) {
   const auto ext = extension(path);
   const Size target{targetWidth, targetHeight};
   if (ext == L".webp")
-    return std::make_unique<WebDecoder>(path, target);
+    return std::make_unique<WebDecoder>(path, target, nativeAnimation);
   if (ext == L".avif" || ext == L".avifs")
-    return std::make_unique<AvifDecoder>(path, target);
-  return std::make_unique<WicDecoder>(path, target);
+    return std::make_unique<AvifDecoder>(path, target, nativeAnimation);
+  return std::make_unique<WicDecoder>(path, target, nativeAnimation);
 }
 
 bool Decoder::region(const std::wstring &path, Region area, unsigned targetWidth,
