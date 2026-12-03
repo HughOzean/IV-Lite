@@ -48,14 +48,15 @@ void unitTests() {
     auto asset = parseManifest(manifest, L"1.9.0");
     expect(asset && asset->version == L"1.10.0" && asset->size == 3, "valid stable manifest");
     expect(!parseManifest(manifest, L"1.10.0") && !parseManifest(manifest, L"9.0.0"), "non-upgrade offered");
-    for (const auto& [from, to] : std::initializer_list<std::pair<std::string, std::string>>{
+    for (const auto& edit : std::initializer_list<std::pair<std::string, std::string>>{
             {"\"draft\":false", "\"draft\":true"}, {"\"prerelease\":false", "\"prerelease\":true"},
             {"\"size\":3", "\"size\":68000000"}, {"\"size\":3", "\"size\":1.2"},
             {"sha256:ba78", "sha256:ga78"}, {"\"state\":\"uploaded\"", "\"state\":\"new\""},
             {"https://github.com/HughOzean/IV-Lite/releases/download/", "https://example.org/download/"},
             {"https://github.com/HughOzean/IV-Lite/releases/tag/", "https://github.com/other/IV-Lite/releases/tag/"},
             {"\"name\":\"IV-Lite.exe\"", "\"name\":\"other.exe\""}}) {
-        rejects([&] { parseManifest(replaced(manifest, from, to), L"0.0.0"); }, "invalid release accepted");
+        const auto invalid = replaced(manifest, edit.first, edit.second);
+        rejects([&] { parseManifest(invalid, L"0.0.0"); }, "invalid release accepted");
     }
     rejects([] { parseManifest("{}", L"0.0.0"); }, "empty manifest accepted");
     rejects([] { parseManifest("{", L"0.0.0"); }, "broken JSON accepted");
