@@ -42,7 +42,7 @@ struct Release {
     uint64_t size{};
 };
 bool isNewer(const std::wstring& candidate, const std::wstring& installed);
-std::optional<Release> parseManifest(const std::wstring& json, const std::wstring& installed);
+std::optional<Release> parseManifest(const std::string& json, const std::wstring& installed);
 bool verifyFile(HANDLE file, const Release& release);
 }
 }

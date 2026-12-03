@@ -17,10 +17,10 @@ void expect(bool valid, const char* what) {
 }
 
 void test(const fs::path& file, unsigned width, unsigned height, unsigned length,
-          unsigned viewportWidth, unsigned viewportHeight, bool checkColors = true) {
+          unsigned viewportWidth, unsigned viewportHeight, bool checkColors = true, bool nativeAnimation = false) {
     const auto start = std::chrono::steady_clock::now();
     std::cout << "Opening " << file.filename().string() << std::endl;
-    auto decoder = iv::Decoder::open(file.wstring(), viewportWidth, viewportHeight);
+    auto decoder = iv::Decoder::open(file.wstring(), viewportWidth, viewportHeight, nativeAnimation);
     expect(decoder->animated() == (length > 1), "wrong animation flag");
     constexpr std::array<unsigned, 3> channels{2, 1, 0}; // red, green, blue in BGRA
     constexpr std::array<unsigned, 3> delays{110, 220, 330};
@@ -28,7 +28,10 @@ void test(const fs::path& file, unsigned width, unsigned height, unsigned length
     for (unsigned n = 0; n < length; ++n) {
         expect(decoder->next(frame), "missing frame");
         expect(frame.sourceWidth == width && frame.sourceHeight == height, "wrong oriented source size");
-        expect(frame.width && frame.width <= viewportWidth && frame.height && frame.height <= viewportHeight, "wrong output bounds");
+        if (nativeAnimation && length > 1)
+            expect(frame.width == width && frame.height == height, "animation lost detail at actual size");
+        else
+            expect(frame.width && frame.width <= viewportWidth && frame.height && frame.height <= viewportHeight, "wrong output bounds");
         expect(frame.pixels.size() == static_cast<size_t>(frame.width) * frame.height * 4, "wrong pixel buffer size");
         if (checkColors) {
             const auto* pixel = frame.pixels.data() + (frame.pixels.size() / 8) * 4;
@@ -58,8 +61,10 @@ int wmain(int argc, wchar_t** argv) {
         const fs::path fixtures(argv[1]);
         for (const auto* file : {"still.jpeg", "still.png", "still.bmp", "still.tiff", "still.webp", "still.avif"})
             test(fixtures / file, 32, 16, 1, 24, 24);
-        for (const auto* file : {"motion.gif", "motion.webp", "motion.avif"})
+        for (const auto* file : {"motion.gif", "motion.webp", "motion.avif"}) {
             test(fixtures / file, 32, 16, 3, 24, 24);
+            test(fixtures / file, 32, 16, 3, 24, 24, true, true);
+        }
         test(fixtures / "rotated.jpg", 16, 32, 1, 24, 24);
         test(fixtures / "large.jpg", 8192, 4096, 1, 640, 320, false);
         testTile(fixtures / "large.jpg", {6016, 2816, 24, 24}, 8192, 4096);

@@ -4,6 +4,7 @@
   "builtin-baseline": "d7174ea7ca8398c3aa270ce7d8e48470913fd71b",
   "dependencies": [
     { "name": "libavif", "default-features": false, "features": ["dav1d"] },
-    { "name": "libwebp", "default-features": false }
+    { "name": "libwebp", "default-features": false },
+    "nlohmann-json"
   ]
 }

@@ -2,9 +2,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shlobj.h>
-#include <roapi.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Foundation.Collections.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,7 +30,7 @@ using update_detail::Release;
 namespace fs = std::filesystem;
 constexpr wchar_t installedVersion[] = IV_WIDE(IV_LITE_VERSION);
 constexpr wchar_t api[] = L"https://api.github.com/repos/HughOzean/IV-Lite/releases/latest";
-constexpr wchar_t releasePage[] = L"https://github.com/HughOzean/IV-Lite/releases/";
+constexpr char releasePage[] = "https://github.com/HughOzean/IV-Lite/releases/";
 constexpr uint64_t maxInstaller = 64ull * 1024 * 1024;
 constexpr DWORD maxMetadata = 1024 * 1024;
 
@@ -68,15 +66,6 @@ std::array<unsigned, 3> numbers(const std::wstring& version) {
     }
     need(pos == version.size(), invalid);
     return parts;
-}
-
-std::wstring utf8(const std::string& text) {
-    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
-    need(length > 0, L"版本清单不是有效的 UTF-8 文本。");
-    std::wstring wide(length, L'\0');
-    need(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), wide.data(), length) == length,
-         L"读取版本清单失败。");
-    return wide;
 }
 
 struct Internet {
@@ -258,7 +247,7 @@ std::optional<Release> latest(HANDLE cancel, const std::wstring& installed) {
     get(api, true, cancel, maxMetadata, [&](const unsigned char* bytes, DWORD count) {
         json.append(reinterpret_cast<const char*>(bytes), count);
     });
-    return update_detail::parseManifest(utf8(json), installed);
+    return update_detail::parseManifest(json, installed);
 }
 
 std::unique_ptr<Package> stage(const Release& release, HANDLE cancel, const std::wstring& installed) {
@@ -305,41 +294,38 @@ bool isNewer(const std::wstring& candidate, const std::wstring& installed) {
     return numbers(candidate) > numbers(installed);
 }
 
-std::optional<Release> parseManifest(const std::wstring& json, const std::wstring& installed) {
-    using namespace winrt::Windows::Data::Json;
-    const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
-    struct Apartment {
-        bool initialized;
-        ~Apartment() { if (initialized) RoUninitialize(); }
-    } apartment{SUCCEEDED(hr)};
-    need(SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE, L"无法初始化更新服务。");
+std::optional<Release> parseManifest(const std::string& json, const std::wstring& installed) {
     try {
-        auto data = JsonObject::Parse(json);
-        const std::wstring tag(data.GetNamedString(L"tag_name"));
-        need(!data.GetNamedBoolean(L"draft") && !data.GetNamedBoolean(L"prerelease") && tag.size() > 1 && tag.front() == L'v',
+        const auto data = nlohmann::json::parse(json);
+        const auto& tag = data.at("tag_name").get_ref<const std::string&>();
+        need(!data.at("draft").get<bool>() && !data.at("prerelease").get<bool>() && tag.size() > 1 && tag.front() == 'v',
              L"更新源没有返回正式发布版本。");
-        need(std::wstring(data.GetNamedString(L"html_url")) == std::wstring(releasePage) + L"tag/" + tag,
-             L"发布版本未来自官方仓库。");
-        const auto version = tag.substr(1);
+        need(data.at("html_url") == std::string(releasePage) + "tag/" + tag, L"发布版本未来自官方仓库。");
+        const std::wstring version(tag.begin() + 1, tag.end());
         if (!isNewer(version, installed)) return std::nullopt;
+        const auto& assets = data.at("assets");
+        need(assets.is_array(), L"版本清单中的安装包列表无效。");
         std::optional<Release> found;
-        for (const auto& item : data.GetNamedArray(L"assets")) {
-            const auto asset = item.GetObject();
-            if (asset.GetNamedString(L"name") != L"IV-Lite.exe") continue;
-            const double size = asset.GetNamedNumber(L"size");
-            const std::wstring digest(asset.GetNamedString(L"digest"));
-            const auto url = std::wstring(releasePage) + L"download/" + tag + L"/IV-Lite.exe";
-            need(!found && asset.GetNamedString(L"state") == L"uploaded" && std::wstring(asset.GetNamedString(L"browser_download_url")) == url &&
+        for (const auto& asset : assets) {
+            if (asset.at("name") != "IV-Lite.exe") continue;
+            const auto& length = asset.at("size");
+            need(length.is_number(), L"官方安装包大小无效。");
+            const double size = length.get<double>();
+            const auto& digest = asset.at("digest").get_ref<const std::string&>();
+            const auto url = std::string(releasePage) + "download/" + tag + "/IV-Lite.exe";
+            need(!found && asset.at("state") == "uploaded" && asset.at("browser_download_url") == url &&
                  size > 0 && size <= maxInstaller && size == std::floor(size), L"官方安装包信息不完整。");
-            need(digest.size() == 71 && digest.compare(0, 7, L"sha256:") == 0 &&
-                 std::all_of(digest.begin() + 7, digest.end(), [](wchar_t c) {
-                     return (c >= L'a' && c <= L'f') || (c >= L'0' && c <= L'9');
+            need(digest.size() == 71 && digest.compare(0, 7, "sha256:") == 0 &&
+                 std::all_of(digest.begin() + 7, digest.end(), [](char c) {
+                     return (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9');
                  }), L"官方发布缺少有效的 SHA-256 校验值。");
-            found = Release{version, url, digest.substr(7), static_cast<uint64_t>(size)};
+            // Version validation restricts the URL and digest to ASCII.
+            found = Release{version, std::wstring(url.begin(), url.end()), std::wstring(digest.begin() + 7, digest.end()),
+                            static_cast<uint64_t>(size)};
         }
         need(found.has_value(), L"此版本没有适用的 Windows 安装包。");
         return found;
-    } catch (const winrt::hresult_error&) {
+    } catch (const nlohmann::json::exception&) {
         throw Failure{L"GitHub 返回的版本清单格式无效。"};
     }
 }

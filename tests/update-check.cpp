@@ -21,14 +21,14 @@ void rejects(Function test, const char* why) {
     throw std::runtime_error(why);
 }
 
-std::wstring replaced(std::wstring json, const std::wstring& from, const std::wstring& to) {
+std::string replaced(std::string json, const std::string& from, const std::string& to) {
     const auto pos = json.find(from);
     expect(pos != json.npos, "invalid test case");
     json.replace(pos, from.size(), to);
     return json;
 }
 
-constexpr wchar_t manifest[] = LR"json({
+constexpr char manifest[] = R"json({
   "assets": [{"size":3, "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
               "name":"IV-Lite.exe", "state":"uploaded",
               "browser_download_url":"https://github.com/HughOzean/IV-Lite/releases/download/v1.10.0/IV-Lite.exe"}],
@@ -38,26 +38,29 @@ constexpr wchar_t manifest[] = LR"json({
 })json";
 
 void unitTests() {
+    std::cout << "Comparing stable version numbers" << std::endl;
     expect(isNewer(L"2.0.0", L"1.99.99") && isNewer(L"1.10.0", L"1.9.99"), "version ordering");
     expect(!isNewer(L"1.0.0", L"1.0.1") && !isNewer(L"1.0.0", L"1.0.0"), "downgrade or equal");
     for (const auto* version : {L"1.0", L"01.0.0", L"1.2.3-beta", L"1.2.3.4", L"1.2.+1", L"1.2.4294967296"})
         rejects([&] { isNewer(version, L"0.0.0"); }, "invalid version accepted");
 
+    std::cout << "Validating UTF-8 release metadata" << std::endl;
     auto asset = parseManifest(manifest, L"1.9.0");
     expect(asset && asset->version == L"1.10.0" && asset->size == 3, "valid stable manifest");
     expect(!parseManifest(manifest, L"1.10.0") && !parseManifest(manifest, L"9.0.0"), "non-upgrade offered");
-    for (const auto& [from, to] : std::initializer_list<std::pair<std::wstring, std::wstring>>{
-            {L"\"draft\":false", L"\"draft\":true"}, {L"\"prerelease\":false", L"\"prerelease\":true"},
-            {L"\"size\":3", L"\"size\":68000000"}, {L"\"size\":3", L"\"size\":1.2"},
-            {L"sha256:ba78", L"sha256:ga78"}, {L"\"state\":\"uploaded\"", L"\"state\":\"new\""},
-            {L"https://github.com/HughOzean/IV-Lite/releases/download/", L"https://example.org/download/"},
-            {L"https://github.com/HughOzean/IV-Lite/releases/tag/", L"https://github.com/other/IV-Lite/releases/tag/"},
-            {L"\"name\":\"IV-Lite.exe\"", L"\"name\":\"other.exe\""}}) {
+    for (const auto& [from, to] : std::initializer_list<std::pair<std::string, std::string>>{
+            {"\"draft\":false", "\"draft\":true"}, {"\"prerelease\":false", "\"prerelease\":true"},
+            {"\"size\":3", "\"size\":68000000"}, {"\"size\":3", "\"size\":1.2"},
+            {"sha256:ba78", "sha256:ga78"}, {"\"state\":\"uploaded\"", "\"state\":\"new\""},
+            {"https://github.com/HughOzean/IV-Lite/releases/download/", "https://example.org/download/"},
+            {"https://github.com/HughOzean/IV-Lite/releases/tag/", "https://github.com/other/IV-Lite/releases/tag/"},
+            {"\"name\":\"IV-Lite.exe\"", "\"name\":\"other.exe\""}}) {
         rejects([&] { parseManifest(replaced(manifest, from, to), L"0.0.0"); }, "invalid release accepted");
     }
-    rejects([] { parseManifest(L"{}", L"0.0.0"); }, "empty manifest accepted");
-    rejects([] { parseManifest(L"{", L"0.0.0"); }, "broken JSON accepted");
+    rejects([] { parseManifest("{}", L"0.0.0"); }, "empty manifest accepted");
+    rejects([] { parseManifest("{", L"0.0.0"); }, "broken JSON accepted");
 
+    std::cout << "Verifying a known SHA-256 digest on disk" << std::endl;
     // The kernel removes this scratch file when its last handle closes.
     wchar_t folder[MAX_PATH]{}, path[MAX_PATH]{};
     expect(GetTempPathW(MAX_PATH, folder) > 0 && GetTempFileNameW(folder, L"ivu", 0, path), "temp path");
@@ -99,12 +102,15 @@ void liveTest() {
     iv::Updater updater;
     updater.attach(sink, WM_APP + 1);
     expect(!updater.download() && !updater.launch(), "installer available before check");
+    std::cout << "Checking the public GitHub Releases API" << std::endl;
     expect(updater.check(), "check failed to start");
     const auto release = waitFor(updater, iv::UpdateStatus::available, 45000);
     expect(!updater.launch(), "installer available before download consent");
+    std::wcout << L"Downloading v" << release.version << L" (" << release.size << L" bytes)" << std::endl;
     expect(updater.download(), "download failed to start");
     const auto ready = waitFor(updater, iv::UpdateStatus::ready, 200000);
     expect(ready.version == release.version && ready.size == release.size && ready.size > 0, "release changed");
+    std::cout << "Discarding the verified installer" << std::endl;
     updater.stop(); // Discards the verified package without launching it.
     expect(!updater.check() && !updater.launch(), "updater accepted work after close");
     DestroyWindow(sink);
