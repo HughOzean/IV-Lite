@@ -1,6 +1,6 @@
 {
   "name": "iv-lite",
-  "version-string": "1.1.0",
+  "version-string": "1.2.0",
   "builtin-baseline": "d7174ea7ca8398c3aa270ce7d8e48470913fd71b",
   "dependencies": [
     { "name": "libavif", "default-features": false, "features": ["dav1d"] },

@@ -15,6 +15,8 @@
 
 #include "decoder.h"
 #include "settings.h"
+#include "updater.h"
+#include <ctime>
 #include "toolbar-hover.h"
 #include <algorithm>
 #include <array>
@@ -23,6 +25,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,8 +38,8 @@
 namespace {
 using namespace Gdiplus;
 namespace fs = std::filesystem;
-constexpr UINT frameMessage = WM_APP + 1, folderMessage = WM_APP + 2;
-constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3;
+constexpr UINT frameMessage = WM_APP + 1, folderMessage = WM_APP + 2, updateMessage = WM_APP + 3;
+constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3, updateTimer = 4;
 constexpr int actualButton = 201, prevButton = 202, slideButton = 203, nextButton = 204, settingsButton = 205;
 constexpr wchar_t settingsKey[] = L"Software\\IV-Lite";
 constexpr wchar_t filter[] =
@@ -44,6 +47,7 @@ constexpr wchar_t filter[] =
 constexpr std::array<int, 6> intervals{1, 2, 3, 5, 10, 30};
 constexpr std::array<const wchar_t*, 5> buttonNames{L"实际大小 (↑)", L"上一张 (←)", L"播放幻灯片", L"下一张 (→)", L"设置"};
 constexpr wchar_t pauseName[] = L"暂停幻灯片";
+constexpr wchar_t fitName[] = L"适应窗口 (↓)";
 enum class Theme : DWORD { system, light, dark };
 enum class Scale { fit, actual, custom };
 
@@ -181,6 +185,9 @@ struct CanvasSurface {
 class Viewer {
     HWND window{}, tooltip{};
     std::array<HWND, 5> buttons{};
+    iv::Updater updater;
+    HWND updateDialog{};
+    bool promptedUpdate{}, installingUpdate{}, requestedInstall{}, pendingUpdatePrompt{};
     HINSTANCE instance{};
     UINT dpi{96};
     HFONT font{}, heading{};
@@ -188,6 +195,7 @@ class Viewer {
     int seconds{3};
     bool dark{}, playing{}, animated{}, dragging{};
     bool fullscreenSlideshow{}, fullscreen{}, settingsOpen{};
+    bool trackWindowState{}, windowedMaximized{}, buttonSelectsFit{};
     WINDOWPLACEMENT beforeFullscreen{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowedStyle{};
     Scale scale{Scale::fit};
@@ -231,10 +239,14 @@ class Viewer {
         RECT r = viewport();
         return std::min({3.0, double(r.right) / shown.sourceWidth, double(r.bottom) / shown.sourceHeight});
     }
+    double minimumZoom() const {
+        const double fit = fitZoom();
+        return animated ? std::min(1.0, fit) : fit;
+    }
     double zoom() const {
         if (scale == Scale::actual) return 1;
         if (scale == Scale::fit) return fitZoom();
-        return std::clamp(customZoom, fitZoom(), 3.0);
+        return std::clamp(customZoom, minimumZoom(), 3.0);
     }
     void clampPan() {
         if (!hasImage()) return;
@@ -249,6 +261,7 @@ class Viewer {
     void decodeLoop() {
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
+            constexpr unsigned native = std::numeric_limits<unsigned>::max();
             std::unique_ptr<iv::Decoder> reader;
             DecodeJob job;
             uint64_t ticket{};
@@ -267,11 +280,17 @@ class Viewer {
                     if (!job.advance || !reader) {
                         reader.reset();
                         reader = iv::Decoder::open(job.path, job.width, job.height);
+                        if (reader->animated()) {
+                            // Frame count is available before decoding. Keep one bounded native
+                            // resolution throughout playback so a wheel event never seeks to frame 1.
+                            reader.reset();
+                            reader = iv::Decoder::open(job.path, native, native);
+                        }
                     }
                     if (!reader->next(result.image)) {
                         if (!job.advance) throw std::runtime_error("The image has no readable frames.");
                         reader.reset();
-                        reader = iv::Decoder::open(job.path, job.width, job.height);
+                        reader = iv::Decoder::open(job.path, native, native);
                         if (!reader->next(result.image)) throw std::runtime_error("Empty animation.");
                     }
                     result.animated = reader->animated();
@@ -347,6 +366,13 @@ class Viewer {
         ti.uId = reinterpret_cast<UINT_PTR>(buttons[index]);
         ti.lpszText = const_cast<wchar_t*>(label);
         SendMessageW(tooltip, add ? TTM_ADDTOOLW : TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    void updateScaleTip() {
+        const bool toFit = scale == Scale::actual ||
+            (scale == Scale::custom && std::abs(zoom() - 1.0) < 1e-6);
+        if (buttonSelectsFit == toFit) return;
+        buttonSelectsFit = toFit;
+        setTip(0, toFit ? fitName : buttonNames[0], false);
     }
     void createControls() {
         tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
@@ -569,11 +595,11 @@ class Viewer {
             SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
             scaleTo(Scale::fit);
         } else {
-            fullscreen = false;
             SetWindowLongPtrW(window, GWL_STYLE, windowedStyle);
             SetWindowPlacement(window, &beforeFullscreen);
             SetWindowPos(window, nullptr, 0, 0, 0, 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            fullscreen = false;
             for (HWND button : buttons) ShowWindow(button, SW_SHOWNA);
             layout();
         }
@@ -581,6 +607,7 @@ class Viewer {
     }
     void setPlaying(bool play) {
         playing = play;
+        if (!play && pendingUpdatePrompt) PostMessageW(window, updateMessage, 0, 0);
         updateFullscreen();
         setTip(2, playing ? pauseName : buttonNames[2], false);
         InvalidateRect(buttons[2], nullptr, FALSE);
@@ -617,6 +644,7 @@ class Viewer {
         deadline = 0;
         animated = false;
         scale = Scale::fit;
+        updateScaleTip();
         offsetX = offsetY = 0;
         error.clear();
         RECT view = viewport();
@@ -695,10 +723,10 @@ class Viewer {
         return true;
     }
     void detail() {
-        if (!hasImage() || IsIconic(window)) return;
+        if (!hasImage() || animated || IsIconic(window)) return;
         const double z = std::min(1.0, zoom());
         const bool lacksDetail = shown.width + 1 < z*shown.sourceWidth || shown.height + 1 < z*shown.sourceHeight;
-        if (!animated && regionSupported && lacksDetail && zoom() > fitZoom() * 1.01 && requestTile()) return;
+        if (regionSupported && lacksDetail && zoom() > fitZoom() * 1.01 && requestTile()) return;
         if (tile || tileRequest) {
             tileRaster.reset();
             canvas.valid = false;
@@ -734,7 +762,8 @@ class Viewer {
         } else offsetX = offsetY = 0;
         clampPan();
         InvalidateRect(window, &view, FALSE);
-        SetTimer(window, detailTimer, 120, nullptr);
+        updateScaleTip();
+        if (!animated) SetTimer(window, detailTimer, 120, nullptr);
     }
     void present(Decoded result) {
         const bool first = !hasImage();
@@ -742,12 +771,16 @@ class Viewer {
         canvas.valid = false;
         shown = std::move(result.image);
         animated = result.animated;
+        if (first && animated) {
+            scale = Scale::actual;
+            updateScaleTip();
+        }
         clampPan();
         RECT view = viewport();
         InvalidateRect(window, &view, FALSE);
         if (first) {
             scheduleSlide();
-            SetTimer(window, detailTimer, 150, nullptr);
+            if (!animated) SetTimer(window, detailTimer, 150, nullptr);
         }
         if (animated) {
             const UINT delay = std::clamp(shown.delayMs, 10U, 600000U);
@@ -796,12 +829,89 @@ class Viewer {
             present(std::move(*result));
         }
     }
+    void checkAutomatically() {
+        // Multiple Explorer windows share a single daily check for this Windows user.
+        HANDLE gate = CreateMutexW(nullptr, FALSE, L"Local\\IV-Lite-AutomaticUpdateCheck");
+        if (!gate) return;
+        const DWORD lock = WaitForSingleObject(gate, 0);
+        if (lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED) {
+            const auto now = static_cast<DWORD>(std::time(nullptr));
+            const auto last = readSetting(L"LastUpdateCheck", 0);
+            if ((now < last || now - last >= 86400) && updater.check()) {
+                writeSetting(L"LastUpdateCheck", now);
+                promptedUpdate = false;
+            }
+            ReleaseMutex(gate);
+        }
+        CloseHandle(gate);
+    }
+    void checkManually(HWND dialog) {
+        updateDialog = dialog;
+        if (installingUpdate) return;
+        const auto current = updater.snapshot().status;
+        if (current == iv::UpdateStatus::downloading || current == iv::UpdateStatus::ready) {
+            iv::setUpdateStatus(dialog, L"正在准备安装更新…", true);
+            return;
+        }
+        promptedUpdate = false;
+        pendingUpdatePrompt = false;
+        if (current != iv::UpdateStatus::checking && updater.check())
+            writeSetting(L"LastUpdateCheck", static_cast<DWORD>(std::time(nullptr)));
+    }
+    void updateChanged() {
+        const auto state = updater.snapshot();
+        const HWND dialog = updateDialog && IsWindow(updateDialog) ? updateDialog : nullptr;
+        switch (state.status) {
+        case iv::UpdateStatus::current: {
+            pendingUpdatePrompt = false;
+            const auto message = L"当前已是最新版本（" + state.version + L"）。";
+            if (dialog) iv::setUpdateStatus(dialog, message.c_str(), false);
+            break;
+        }
+        case iv::UpdateStatus::available: {
+            if (promptedUpdate) break;
+            if (!dialog && (playing || settingsOpen || window != GetForegroundWindow())) {
+                pendingUpdatePrompt = true;
+                break;
+            }
+            pendingUpdatePrompt = false;
+            promptedUpdate = true;
+            const auto title = L"发现新版本 " + state.version;
+            if (dialog) iv::setUpdateStatus(dialog, title.c_str(), false);
+            const auto message = title + L"。现在下载并安装吗？安装完成后将重新打开 IV-Lite。";
+            if (MessageBoxW(dialog ? dialog : window, message.c_str(), L"IV-Lite 更新",
+                            MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                requestedInstall = updater.download();
+                if (dialog && requestedInstall) iv::setUpdateStatus(dialog, L"正在下载安装包…", true);
+            }
+            break;
+        }
+        case iv::UpdateStatus::downloading:
+            if (dialog) iv::setUpdateStatus(dialog, L"正在下载安装包…", true);
+            break;
+        case iv::UpdateStatus::ready:
+            if (!installingUpdate && updater.launch()) {
+                installingUpdate = true;
+                if (dialog) SendMessageW(dialog, WM_CLOSE, 0, 0);
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+            break;
+        case iv::UpdateStatus::failed:
+            pendingUpdatePrompt = false;
+            if (dialog) iv::setUpdateStatus(dialog, state.error.c_str(), false);
+            else if (requestedInstall)
+                MessageBoxW(window, state.error.c_str(), L"IV-Lite 更新", MB_OK | MB_ICONWARNING);
+            requestedInstall = false;
+            break;
+        default: break;
+        }
+    }
     void openSettings() {
         if (settingsOpen) return;
         settingsOpen = true;
         KillTimer(window, slideTimer);
         iv::Settings values{static_cast<unsigned>(seconds), static_cast<unsigned>(theme), fullscreenSlideshow};
-        if (iv::showSettings(window, values)) {
+        if (iv::showSettings(window, values, [this](HWND dialog) { checkManually(dialog); })) {
             seconds = static_cast<int>(values.intervalSeconds);
             theme = static_cast<Theme>(values.theme);
             fullscreenSlideshow = values.fullscreenSlideshow;
@@ -811,12 +921,14 @@ class Viewer {
             applyTheme();
             updateFullscreen();
         }
+        updateDialog = nullptr;
         settingsOpen = false;
+        if (pendingUpdatePrompt) PostMessageW(window, updateMessage, 0, 0);
         scheduleSlide();
     }
     void command(int id) {
         switch (id) {
-        case actualButton: scaleTo(Scale::actual); break;
+        case actualButton: scaleTo(buttonSelectsFit ? Scale::fit : Scale::actual); break;
         case prevButton: navigate(-1); break;
         case slideButton:
             if (path.empty()) openPicker();
@@ -839,6 +951,8 @@ class Viewer {
             updateFonts();
             applyTheme();
             DragAcceptFiles(window, TRUE);
+            updater.attach(window, updateMessage);
+            SetTimer(window, updateTimer, 2000, nullptr);
             decoderThread = std::thread(&Viewer::decodeLoop, this);
             scannerThread = std::thread(&Viewer::scanLoop, this);
             return 0;
@@ -878,7 +992,12 @@ class Viewer {
             if (wp != SIZE_MINIMIZED) {
                 layout();
                 InvalidateRect(window, nullptr, FALSE);
-                if (hasImage()) SetTimer(window, detailTimer, 180, nullptr);
+                if (trackWindowState && !fullscreen && (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED))
+                    windowedMaximized = wp == SIZE_MAXIMIZED;
+                if (hasImage()) {
+                    updateScaleTip();
+                    if (!animated) SetTimer(window, detailTimer, 180, nullptr);
+                }
             }
             return 0;
         case WM_LBUTTONDBLCLK:
@@ -925,10 +1044,13 @@ class Viewer {
         case WM_MOUSEWHEEL: {
             if (hasImage()) {
                 const double delta = double(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
-                const double next = std::clamp(zoom() * std::pow(1.2, delta), fitZoom(), 3.0);
+                const double next = std::clamp(zoom() * std::pow(1.2, delta), minimumZoom(), 3.0);
                 POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
                 ScreenToClient(window, &p);
-                scaleTo(next == fitZoom() ? Scale::fit : Scale::custom, next, &p);
+                Scale mode = Scale::custom;
+                if (next == fitZoom()) mode = Scale::fit;
+                else if (std::abs(next - 1.0) < 1e-6) mode = Scale::actual;
+                scaleTo(mode, next, &p);
             }
             return 0;
         }
@@ -944,6 +1066,10 @@ class Viewer {
             if (length) { file.resize(length); setPlaying(false); load(file); }
             return 0;
         }
+        case WM_ACTIVATE:
+            if (LOWORD(wp) != WA_INACTIVE && pendingUpdatePrompt) PostMessageW(window, updateMessage, 0, 0);
+            break;
+        case updateMessage: updateChanged(); return 0;
         case frameMessage: frameReady(); return 0;
         case folderMessage:
             if (auto items = scan.collect()) {
@@ -953,6 +1079,11 @@ class Viewer {
             }
             return 0;
         case WM_TIMER:
+            if (wp == updateTimer) {
+                SetTimer(window, updateTimer, 3600000, nullptr);
+                checkAutomatically();
+                return 0;
+            }
             if (wp == frameTimer) {
                 KillTimer(window, frameTimer);
                 if (upcoming) {
@@ -970,6 +1101,8 @@ class Viewer {
             }
             return 0;
         case WM_DESTROY:
+            if (trackWindowState) writeSetting(L"Maximized", windowedMaximized);
+            updater.stop();
             decode.stop();
             scan.stop();
             PostQuitMessage(0);
@@ -1036,7 +1169,14 @@ public:
         int h = std::min(px(730), int(work.bottom - work.top));
         if (!CreateWindowExW(WS_EX_CONTROLPARENT, className, L"IV-Lite", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT, CW_USEDEFAULT, w, h, nullptr, nullptr, app, this)) return 1;
-        ShowWindow(window, show);
+        windowedMaximized = readSetting(L"Maximized", 0) != 0;
+        const bool ordinaryLaunch = show == SW_SHOWNORMAL || show == SW_SHOW || show == SW_SHOWDEFAULT;
+        const int initialShow = ordinaryLaunch && windowedMaximized ? SW_SHOWMAXIMIZED : show;
+        ShowWindow(window, initialShow);
+        // Explorer can provide STARTUPINFO that overrides the first ShowWindow.
+        if (initialShow == SW_SHOWMAXIMIZED && !IsZoomed(window)) ShowWindow(window, SW_SHOWMAXIMIZED);
+        if (IsWindowVisible(window) && !IsIconic(window)) windowedMaximized = IsZoomed(window) != FALSE;
+        trackWindowState = true;
         if (!first.empty()) load(first);
         UpdateWindow(window);
         MSG msg{};

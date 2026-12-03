@@ -41,8 +41,23 @@ if ((RegistryValue 'Software\RegisteredApplications' 'IV-Lite') -ne $capabilitie
 if ((RegistryValue 'Software\Classes\IV-Lite.Image\shell\open\command' '') -ne ('"{0}" "%1"' -f $app)) { throw 'Invalid shell open command' }
 foreach ($ext in $extensions) { CheckRegistration $ext $true }
 & "$PSScriptRoot/window-check.ps1" -Exe $app -Fixtures $Fixtures
+# Exercise the same progress-mode installer handoff as the automatic updater.
+# WaitForExit waits for Setup, not the newly launched viewer's process tree.
+$upgrade = Start-Process -FilePath $Setup -ArgumentList '/SP- /SILENT /NORESTART /IVLITEUPDATE=1' -PassThru
+if (!$upgrade.WaitForExit(90000) -or $upgrade.ExitCode -ne 0) { throw 'Update installation failed' }
+$watch = [Diagnostics.Stopwatch]::StartNew()
+do {
+    $reopened = Get-Process -Name 'IV-Lite' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $app } | Select-Object -First 1
+    if ($reopened) { $handle = [IvWindowCheck]::Find($reopened.Id) }
+    if ($reopened -and $handle -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 100
+} while ($watch.ElapsedMilliseconds -lt 15000)
+if (!$reopened -or $handle -eq [IntPtr]::Zero) { throw 'Updater did not relaunch the installed viewer' }
+[IvWindowCheck]::Post($handle, 0x0010, 0)
+if (!$reopened.WaitForExit(10000)) { throw 'Updated viewer failed to close' }
+if ((RegistryValue 'Software\IV-Lite' 'FullscreenSlideshow') -ne 1) { throw 'Upgrade lost user preferences' }
+Write-Host 'Update-mode installation relaunched the viewer and retained slideshow preferences.'
 # The window test explicitly deselects JFIF and keeps the other 14 formats.
-Install
 foreach ($ext in $extensions) { CheckRegistration $ext ($ext -ne '.jfif') }
 $p = Start-Process -FilePath $uninstall -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
 if ($p.ExitCode -ne 0) { throw "Uninstaller exited with $($p.ExitCode)" }

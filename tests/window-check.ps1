@@ -142,6 +142,8 @@ public static class IvWindowCheck {
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")]
     static extern bool GetWindowRect(IntPtr h, out Rect rect);
     public static string Bounds(IntPtr h) {
@@ -246,6 +248,8 @@ try {
     Wait-RedWidth 96 'fit restored'
     Click-Control 201
     Wait-RedWidth 32 'toolbar actual size'
+    Click-Control 201
+    Wait-RedWidth 96 'second actual-size click restores fit'
     [IvWindowCheck]::Post($window, 0x020A, (2400 -shl 16)) # 20 forward wheel detents
     Wait-RedWidth 96 'wheel zoom capped at 3x'
     [IvWindowCheck]::Post($window, 0x020A, (-2400 -shl 16))
@@ -253,6 +257,17 @@ try {
 
     Press-Key 0x27
     Wait-Title '2.webp'
+    Wait-RedWidth 32 'animated WebP starts at 100 percent'
+    [IvWindowCheck]::Post($window, 0x020A, (120 -shl 16))
+    Wait-For 'animation advances to green at 120 percent' {
+        [Math]::Abs([IvWindowCheck]::PixelWidth($window, 0x19C553) - 38) -le 2
+    }
+    Wait-RedWidth 38 'animation retains zoom across loop'
+    [IvWindowCheck]::Post($window, 0x020A, (-120 -shl 16))
+    Wait-RedWidth 32 'small animation shrinks back to 100 percent'
+    Click-Control 201
+    Wait-RedWidth 96 'actual-size button fits animation'
+
     Press-Key 0x27
     Wait-Title '10.avif'
     Press-Key 0x25 # left
@@ -273,9 +288,16 @@ try {
     Wait-For 'settings window' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -ne [IntPtr]::Zero }
     $settings = [IvWindowCheck]::Find($process.Id, 'IVLiteSettings')
     if ([IvWindowCheck]::Text($settings) -ne '设置 | IV-Lite') { throw 'Unexpected settings title' }
-    foreach ($id in @(401,402,403,404) + (420..434)) {
+    foreach ($id in @(401,402,403,404,405,455) + (420..434)) {
         if ([IvWindowCheck]::GetDlgItem($settings, $id) -eq [IntPtr]::Zero) { throw "Missing settings control $id" }
     }
+    Wait-For 'automatic check initiated without opening the updates control' {
+        (Get-ItemProperty 'HKCU:\Software\IV-Lite').PSObject.Properties['LastUpdateCheck']
+    }
+    [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings, 405), 0xF5, 0)
+    Wait-For 'latest-release response in settings' {
+        [IvWindowCheck]::Text([IvWindowCheck]::GetDlgItem($settings, 455)) -match '已是最新'
+    } 40000
     $fullscreen = [IvWindowCheck]::GetDlgItem($settings, 403)
     $jfif = [IvWindowCheck]::GetDlgItem($settings, 422)
     if ([IvWindowCheck]::ControlMessage($jfif, 0xF0, 0) -ne 1) { throw 'JFIF missing from default registration' }
@@ -313,10 +335,25 @@ try {
     $process.Refresh()
     Write-Host ('Startup to title: {0} ms. Startup to first sampled JPEG preview: {1} ms. Peak working set: {2:N1} MiB.' -f
         $initialTitleMs, $firstFrameMs, ($process.PeakWorkingSet64 / 1MB))
-    [IvWindowCheck]::Post($window, 0x0010, 0) # WM_CLOSE
-    if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) {
-        throw 'Viewer did not exit normally after WM_CLOSE.'
+    [IvWindowCheck]::Post($window, 0x0112, 0xF030) # SC_MAXIMIZE
+    Wait-For 'maximized viewer' { [IvWindowCheck]::IsZoomed($window) }
+    [IvWindowCheck]::Post($window, 0x0112, 0xF020) # SC_MINIMIZE
+    Wait-For 'minimized viewer' { [IvWindowCheck]::IsIconic($window) }
+    foreach ($expectedMax in @($true, $false)) {
+        [IvWindowCheck]::Post($window, 0x0010, 0)
+        if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Viewer did not close normally.' }
+        $process.Dispose()
+        $process = [Diagnostics.Process]::Start($start)
+        Wait-For 'reopened viewer' { [IvWindowCheck]::Find($process.Id) -ne [IntPtr]::Zero }
+        $window = [IvWindowCheck]::Find($process.Id)
+        Wait-Title '11.jpg'
+        Wait-For 'saved maximize/restore state' { [IvWindowCheck]::IsZoomed($window) -eq $expectedMax }
+        [IvWindowCheck]::Post($window, 0x0112, 0xF120) # SC_RESTORE
+        Wait-For 'ordinary window before closing' { ![IvWindowCheck]::IsZoomed($window) }
     }
+    [IvWindowCheck]::Post($window, 0x0010, 0)
+    if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Viewer did not exit normally.' }
+    Write-Host 'Animation scaling and playback, actual-size toggle, update button and remembered maximize/restore states verified.'
 } finally {
     if ($null -ne $process) {
         if (-not $process.HasExited) {

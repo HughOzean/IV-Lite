@@ -10,14 +10,19 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 | --- | --- |
 | ← / → | 按文件名自然顺序切换同文件夹图片，首尾循环 |
 | 滚轮 | 以鼠标位置为中心缩放，范围从适应窗口到原图的 3 倍 |
-| ↑ 或“实际大小” | 100% 显示，拖动可查看其他区域 |
+| ↑ | 100% 显示，拖动可查看其他区域 |
+| “实际大小”按钮 | 在 100% 和适应窗口之间切换 |
 | ↓ | 等比适应窗口，完整显示图片 |
 | 播放 / 暂停 | 按设定的停留时间切换图片 |
 | 设置 | 设置停留时间、全屏幻灯片、界面颜色和文件关联 |
 
-打开图片时自动适应窗口。极小图片最多放大到 3 倍，仍有留白时居中显示。设置保存在当前 Windows 用户下，默认停留 3 秒、跟随系统主题，并在窗口内播放幻灯片。勾选「全屏幻灯片」后，播放时使用当前显示器，按 Esc 或空格停止并恢复原窗口。
+静态图片默认适应窗口，动态图默认以 100% 播放。小动图可以从原始大小逐步放大到 3 倍并缩回，超过窗口的大动图可缩小到适应窗口。再次启动时会恢复上次窗口的最大化或普通状态。设置保存在当前 Windows 用户下，默认停留 3 秒、跟随系统主题，并在窗口内播放幻灯片。勾选「全屏幻灯片」后，播放时使用当前显示器，按 Esc 或空格停止并恢复原窗口。
 
 在设置中勾选需要关联的扩展名，再打开 Windows 默认应用设置，选择 IV-Lite 并确认。可在 Windows 的「已安装的应用」中卸载。
+
+## 更新
+
+从 v1.2.0 起，查看器会在运行时每天后台检查一次 GitHub Releases 正式版。也可随时在设置中点「检查更新」。发现新版后确认安装，查看器会下载安装包、验证 SHA-256，然后启动安装并重新打开。v1.1.0 及更早的版本需先从下载页手动升级一次。
 
 ## 内存与加载
 
@@ -31,7 +36,7 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-release
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
-ISCC.exe /DAppVersion=1.1.0 installer/IV-Lite.iss
+ISCC.exe /DAppVersion=1.2.0 installer/IV-Lite.iss
 ```
 
 GitHub Actions 在 Windows 上构建安装包，实际安装后测试窗口、文件关联注册和卸载。版本标签通过测试后，工作流将安装包（IV-Lite.exe）、SHA-256 和第三方许可声明上传到 GitHub Releases，并部署下载页。

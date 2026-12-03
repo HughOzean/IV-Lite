@@ -14,6 +14,7 @@
 
 [Setup]
 AppId=HughOzean.IV-Lite
+SetupMutex=HughOzean.IV-Lite.Setup
 AppName=IV-Lite
 AppVersion={#AppVersion}
 AppPublisher=HughOzean
@@ -80,11 +81,17 @@ Root: HKCU; Subkey: "Software\Classes\{#Extensions[Index]}\OpenWithProgids"; Val
 #for {Index = 0; Index < DimOf(Extensions); Index++} RegisterExtension
 
 [Run]
+Filename: "{app}\IV-Lite.exe"; Flags: nowait skipifnotsilent; Check: IsViewerUpdate
 Filename: "{app}\IV-Lite.exe"; Description: "{cm:LaunchViewer}"; Flags: postinstall nowait skipifsilent
 Filename: "ms-settings:defaultapps"; Description: "{cm:ChooseDefaults}"; OnlyBelowVersion: 10.0.22000; Flags: shellexec postinstall unchecked nowait skipifsilent
 Filename: "ms-settings:defaultapps?registeredAppUser=IV-Lite"; Description: "{cm:ChooseDefaults}"; MinVersion: 10.0.22000; Flags: shellexec postinstall unchecked nowait skipifsilent
 
 [Code]
+function IsViewerUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:IVLITEUPDATE|0}') = '1';
+end;
+
 function AssociationSelected(Index: Integer): Boolean;
 var
   Mask: Cardinal;

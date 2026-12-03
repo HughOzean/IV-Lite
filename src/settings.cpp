@@ -21,7 +21,8 @@ constexpr wchar_t progId[] = L"IV-Lite.Image";
 constexpr wchar_t appClass[] = L"Software\\Classes\\Applications\\IV-Lite.exe";
 constexpr unsigned intervalId = 401, themeId = 402, fullscreenId = 403, defaultsId = 404, formatId = 420;
 constexpr unsigned intervalLabel = 451, themeLabel = 452, formatLabel = 453, formatHint = 454;
-constexpr int dialogWidth = 436, dialogHeight = 330;
+constexpr unsigned updateId = 405, updateStatusId = 455;
+constexpr int dialogWidth = 436, dialogHeight = 398;
 constexpr std::array<unsigned, 6> intervals{1, 2, 3, 5, 10, 30};
 constexpr std::array<const wchar_t*, 3> themes{L"跟随系统", L"浅色", L"深色"};
 constexpr std::array<const wchar_t*, 15> extensions{
@@ -130,6 +131,7 @@ void openSystemDefaults(HWND owner) {
 class SettingsWindow {
     HWND owner, window{};
     Settings& settings;
+    const UpdateCheck& onCheck;
     UINT dpi = 96;
     HFONT font{}, heading{};
     HBRUSH panelBrush{}, fieldBrush{};
@@ -165,9 +167,12 @@ class SettingsWindow {
             if (!add(id, L"BUTTON", extensions[i], check)) return false;
             CheckDlgButton(window, id, initialMask & (1u << i) ? BST_CHECKED : BST_UNCHECKED);
         }
-        if (!add(defaultsId, L"BUTTON", L"保存并打开默认应用", WS_TABSTOP | BS_OWNERDRAW) ||
+        if (!add(updateId, L"BUTTON", L"检查更新", WS_TABSTOP | BS_OWNERDRAW) ||
+            !add(updateStatusId, L"STATIC", L"", SS_LEFT | SS_NOPREFIX) ||
+            !add(defaultsId, L"BUTTON", L"保存并打开默认应用", WS_TABSTOP | BS_OWNERDRAW) ||
             !add(IDOK, L"BUTTON", L"保存", WS_TABSTOP | BS_OWNERDRAW) ||
             !add(IDCANCEL, L"BUTTON", L"取消", WS_TABSTOP | BS_OWNERDRAW)) return false;
+        if (!onCheck) EnableWindow(item(updateId), FALSE);
         size_t current = 2;
         for (size_t i = 0; i < intervals.size(); ++i) {
             auto label = std::to_wstring(intervals[i]) + L" 秒";
@@ -250,9 +255,11 @@ class SettingsWindow {
         place(formatHint, 18, 150, width - 36, 38);
         for (unsigned i = 0; i < extensions.size(); ++i)
             place(formatId + i, 18 + int(i % 5) * cell, 187 + int(i / 5) * 26, cell, 24);
-        place(defaultsId, 18, 280, 157, 32);
-        place(IDOK, width - 163, 280, 68, 32);
-        place(IDCANCEL, width - 86, 280, 68, 32);
+        place(updateId, 18, 281, 92, 32);
+        place(updateStatusId, 122, 285, width - 140, 56);
+        place(defaultsId, 18, 348, 157, 32);
+        place(IDOK, width - 163, 348, 68, 32);
+        place(IDCANCEL, width - 86, 348, 68, 32);
     }
 
     void save(bool openDefaults) {
@@ -288,6 +295,7 @@ class SettingsWindow {
             face = GetSysColor(primary || pressed ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
             ink = GetSysColor(primary || pressed ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT);
         }
+        if (di.itemState & ODS_DISABLED) ink = highContrast ? GetSysColor(COLOR_GRAYTEXT) : secondary;
         const int old = SaveDC(di.hDC);
         auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
         SetDCBrushColor(di.hDC, face);
@@ -375,7 +383,11 @@ class SettingsWindow {
         case WM_COMMAND:
             if (LOWORD(wp) == themeId && HIWORD(wp) == CBN_SELCHANGE) updateColors();
             else if (HIWORD(wp) == BN_CLICKED) {
-                if (LOWORD(wp) == IDCANCEL) DestroyWindow(window);
+                if (LOWORD(wp) == updateId && onCheck && IsWindowEnabled(item(updateId))) {
+                    setUpdateStatus(window, L"正在检查更新…", true);
+                    try { onCheck(window); }
+                    catch (...) { setUpdateStatus(window, L"未能开始检查更新，请重试。", false); }
+                } else if (LOWORD(wp) == IDCANCEL) DestroyWindow(window);
                 else if (LOWORD(wp) == IDOK || LOWORD(wp) == defaultsId) save(LOWORD(wp) == defaultsId);
             }
             return 0;
@@ -400,7 +412,8 @@ class SettingsWindow {
     }
 
 public:
-    SettingsWindow(HWND parent, Settings& values) : owner(parent), settings(values) {}
+    SettingsWindow(HWND parent, Settings& values, const UpdateCheck& callback)
+        : owner(parent), settings(values), onCheck(callback) {}
     ~SettingsWindow() {
         if (font) DeleteObject(font);
         if (heading) DeleteObject(heading);
@@ -453,9 +466,20 @@ public:
 };
 } // namespace
 
-bool showSettings(HWND owner, Settings& values) {
-    SettingsWindow dialog(owner, values);
+bool showSettings(HWND owner, Settings& values, const UpdateCheck& onCheck) {
+    SettingsWindow dialog(owner, values, onCheck);
     return dialog.run();
+}
+
+void setUpdateStatus(HWND dialog, const wchar_t* message, bool checking) {
+    // A background request can finish after the user closes settings.
+    wchar_t name[32]{};
+    if (GetWindowThreadProcessId(dialog, nullptr) != GetCurrentThreadId() ||
+        !GetClassNameW(dialog, name, 32) || std::wcscmp(name, className) != 0) return;
+    auto status = GetDlgItem(dialog, updateStatusId);
+    SetWindowTextW(status, message);
+    EnableWindow(GetDlgItem(dialog, updateId), !checking);
+    NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, status, OBJID_CLIENT, 0);
 }
 
 } // namespace iv
