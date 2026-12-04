@@ -160,6 +160,14 @@ struct Decoded {
 struct DecodeLane {
     Mailbox<DecodeJob, Decoded> queue;
     std::thread thread;
+    void discard() {
+        queue.submit({});
+        if (thread.joinable()) CancelSynchronousIo(thread.native_handle());
+    }
+    void stop() {
+        queue.stop();
+        if (thread.joinable()) CancelSynchronousIo(thread.native_handle());
+    }
 };
 std::wstring errorText(const char* text) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
@@ -301,7 +309,7 @@ class Viewer {
             DecodeJob job;
             uint64_t ticket{};
             while (decode.take(job, ticket)) {
-                if (job.path.empty()) {
+                if (job.path.empty() || !decode.current(ticket)) {
                     reader.reset();
                     continue;
                 }
@@ -327,6 +335,8 @@ class Viewer {
                         reader.reset();
                         reader = iv::Decoder::open(job.path, job.width, job.height, true, allowance);
                     }
+                    if (job.prefetch && !decode.current(ticket))
+                        throw std::runtime_error("Prefetch superseded.");
                     if (!reader->next(result.image)) {
                         if (!job.advance) throw std::runtime_error("The image has no readable frames.");
                         reader.reset();
@@ -627,7 +637,7 @@ class Viewer {
     void discardPrefetch() {
         waitingForPrefetch = false;
         if (prepared) {
-            standby->queue.submit({});
+            standby->discard();
             prepared.reset();
         }
     }
@@ -665,7 +675,7 @@ class Viewer {
         // The decoder stays on its original COM worker, already positioned at frame 2.
         // Revoke any posted or unfinished work from the previously displayed image.
         std::swap(active, standby);
-        standby->queue.submit({});
+        standby->discard();
         prepared.reset();
         return frame;
     }
@@ -738,7 +748,7 @@ class Viewer {
             deferredSteps = 0;
             scan.submit(directory);
         }
-        holdSlideSurface = slideTransition && !warmed && hasImage() && canvas.valid;
+        holdSlideSurface = slideTransition && !warmed && hasImage() && canvas.dc;
         if (!holdSlideSurface) SetWindowTextW(window, (absolute.filename().wstring() + L" | IV-Lite").c_str());
         KillTimer(window, frameTimer);
         KillTimer(window, slideTimer);
@@ -1236,7 +1246,7 @@ class Viewer {
         case WM_DESTROY:
             if (trackWindowState) writeSetting(L"Maximized", windowedMaximized);
             updater.stop();
-            for (auto& lane : lanes) lane.queue.stop();
+            for (auto& lane : lanes) lane.stop();
             scan.stop();
             PostQuitMessage(0);
             return 0;
@@ -1278,7 +1288,7 @@ class Viewer {
 public:
     ~Viewer() {
         scan.stop();
-        for (auto& lane : lanes) lane.queue.stop();
+        for (auto& lane : lanes) lane.stop();
         for (auto& lane : lanes) if (lane.thread.joinable()) lane.thread.join();
         if (scannerThread.joinable()) scannerThread.join();
         if (font) DeleteObject(font);
