@@ -38,7 +38,7 @@ namespace {
 using namespace Gdiplus;
 namespace fs = std::filesystem;
 constexpr UINT frameMessage = WM_APP + 1, folderMessage = WM_APP + 2, updateMessage = WM_APP + 3;
-constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3, updateTimer = 4;
+constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3, updateTimer = 4, prefetchTimer = 5;
 constexpr int actualButton = 201, prevButton = 202, slideButton = 203, nextButton = 204, settingsButton = 205;
 constexpr wchar_t settingsKey[] = L"Software\\IV-Lite";
 constexpr wchar_t filter[] =
@@ -48,7 +48,7 @@ constexpr std::array<const wchar_t*, 5> buttonNames{L"实际大小 (↑)", L"上
 constexpr wchar_t pauseName[] = L"暂停幻灯片";
 constexpr wchar_t fitName[] = L"适应窗口 (↓)";
 enum class Theme : DWORD { system, light, dark };
-enum class Scale { fit, actual, custom };
+enum class Scale { automatic, fit, actual, custom };
 
 DWORD readSetting(const wchar_t* name, DWORD fallback) {
     DWORD value{}, bytes = sizeof(value);
@@ -100,7 +100,7 @@ public:
         std::lock_guard lock(mutex);
         if (!stopping && current(ticket)) {
             ready = std::move(result);
-            PostMessageW(window, message, 0, 0);
+            if (message) PostMessageW(window, message, 0, 0);
         }
     }
     std::optional<Result> collect() {
@@ -122,12 +122,44 @@ struct DecodeJob {
     unsigned width{}, height{};
     bool advance{};
     std::optional<iv::Region> area;
+    bool prefetch{};
 };
+struct FileStamp {
+    uint64_t bytes{}, written{}, created{};
+    bool operator==(const FileStamp& other) const {
+        return bytes == other.bytes && written == other.written && created == other.created;
+    }
+};
+std::optional<FileStamp> fileStamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) ||
+        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return std::nullopt;
+    const auto as64 = [](DWORD high, DWORD low) { return (uint64_t(high) << 32) | low; };
+    return FileStamp{as64(data.nFileSizeHigh, data.nFileSizeLow),
+        as64(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime),
+        as64(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime)};
+}
+uint64_t prefetchAllowance(uint64_t fileSize) {
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) return 0;
+    constexpr uint64_t mib = 1024 * 1024;
+    const uint64_t available = std::min(memory.ullAvailPhys, memory.ullAvailPageFile);
+    // Leave headroom for the visible image, compressed input, codec state and
+    // animation composition, including the next animation frame on the active lane.
+    if (available <= 128*mib || fileSize > (available - 128*mib)/4) return 0;
+    return std::min<uint64_t>(32*mib, (available - 128*mib - fileSize)/16);
+}
 struct Decoded {
     iv::Frame image;
     bool animated{};
     std::wstring error;
     std::optional<iv::Region> area;
+    std::optional<FileStamp> stamp;
+};
+struct DecodeLane {
+    Mailbox<DecodeJob, Decoded> queue;
+    std::thread thread;
 };
 std::wstring errorText(const char* text) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
@@ -197,7 +229,7 @@ class Viewer {
     bool trackWindowState{}, windowedMaximized{}, buttonSelectsFit{};
     WINDOWPLACEMENT beforeFullscreen{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowedStyle{};
-    Scale scale{Scale::fit};
+    Scale scale{Scale::automatic};
     double customZoom{1}, offsetX{}, offsetY{};
     POINT dragStart{};
     HWND hoveredButton{};
@@ -215,9 +247,13 @@ class Viewer {
     bool scanning{};
     int deferredSteps{};
     DecodeJob request;
-    Mailbox<DecodeJob, Decoded> decode;
+    DecodeLane lanes[2];
+    DecodeLane* active = &lanes[0];
+    DecodeLane* standby = &lanes[1];
+    std::optional<DecodeJob> prepared;
+    bool holdSlideSurface{};
     Mailbox<std::wstring, std::vector<std::wstring>> scan;
-    std::thread decoderThread, scannerThread;
+    std::thread scannerThread;
     static constexpr const wchar_t* className = L"IVLiteViewer";
 
     int px(int value) const { return MulDiv(value, dpi, 96); }
@@ -239,10 +275,10 @@ class Viewer {
         return std::min({3.0, double(r.right) / shown.sourceWidth, double(r.bottom) / shown.sourceHeight});
     }
     double minimumZoom() const {
-        const double fit = fitZoom();
-        return animated ? std::min(1.0, fit) : fit;
+        return std::min(1.0, fitZoom());
     }
     double zoom() const {
+        if (scale == Scale::automatic) return minimumZoom();
         if (scale == Scale::actual) return 1;
         if (scale == Scale::fit) return fitZoom();
         return std::clamp(customZoom, minimumZoom(), 3.0);
@@ -257,16 +293,28 @@ class Viewer {
         offsetY = std::clamp(offsetY, -maxY, maxY);
     }
 
-    void decodeLoop() {
+    void decodeLoop(DecodeLane* lane) {
+        auto& decode = lane->queue;
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             std::unique_ptr<iv::Decoder> reader;
             DecodeJob job;
             uint64_t ticket{};
             while (decode.take(job, ticket)) {
+                if (job.path.empty()) {
+                    reader.reset();
+                    continue;
+                }
                 Decoded result;
+                const bool background = job.prefetch && SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
                 try {
                     if (FAILED(hr)) throw std::runtime_error("Cannot initialize the Windows imaging services.");
+                    uint64_t allowance = 0;
+                    if (job.prefetch) {
+                        result.stamp = fileStamp(job.path);
+                        if (result.stamp) allowance = prefetchAllowance(result.stamp->bytes);
+                        if (!allowance) throw std::runtime_error("Slide exceeds prefetch budget.");
+                    }
                     if (job.area) {
                         result.area = job.area;
                         reader.reset();
@@ -277,7 +325,7 @@ class Viewer {
                     }
                     if (!job.advance || !reader) {
                         reader.reset();
-                        reader = iv::Decoder::open(job.path, job.width, job.height, true);
+                        reader = iv::Decoder::open(job.path, job.width, job.height, true, allowance);
                     }
                     if (!reader->next(result.image)) {
                         if (!job.advance) throw std::runtime_error("The image has no readable frames.");
@@ -285,13 +333,19 @@ class Viewer {
                         reader = iv::Decoder::open(job.path, job.width, job.height, true);
                         if (!reader->next(result.image)) throw std::runtime_error("Empty animation.");
                     }
+                    if (job.prefetch && (!(result.stamp == fileStamp(job.path)) ||
+                        result.image.pixels.capacity() > prefetchAllowance(result.stamp->bytes)))
+                        throw std::runtime_error("Prefetched image changed or exceeded its budget.");
                     result.animated = reader->animated();
                     if (!result.animated || !decode.current(ticket)) reader.reset();
                 } catch (const std::exception& ex) {
                     reader.reset();
-                    result.error = errorText(ex.what());
+                    if (!job.prefetch) result.error = errorText(ex.what());
+                    else result = {};
                 }
-                decode.deliver(ticket, std::move(result), window, frameMessage);
+                if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                // A warmed first frame stays in this lane until a slideshow transition.
+                decode.deliver(ticket, std::move(result), window, job.prefetch ? 0 : frameMessage);
             }
         }
         if (SUCCEEDED(hr)) CoUninitialize();
@@ -361,6 +415,7 @@ class Viewer {
     }
     void updateScaleTip() {
         const bool toFit = scale == Scale::actual ||
+            (scale == Scale::automatic && hasImage() && fitZoom() > 1.0) ||
             (scale == Scale::custom && std::abs(zoom() - 1.0) < 1e-6);
         if (buttonSelectsFit == toFit) return;
         buttonSelectsFit = toFit;
@@ -555,6 +610,9 @@ class Viewer {
         if (GetClipBox(dc, &clip) == ERROR) clip = r;
         if (IntersectRect(&dirty, &view, &clip)) {
             if (hasImage()) paintImage(dc, view, dirty);
+            else if (holdSlideSurface && canvas.dc && canvas.size.cx == view.right && canvas.size.cy == view.bottom)
+                BitBlt(dc, dirty.left, dirty.top, dirty.right-dirty.left, dirty.bottom-dirty.top,
+                    canvas.dc, dirty.left, dirty.top, SRCCOPY);
             else paintEmpty(dc, view, dirty);
         }
         RECT bar{0, view.bottom, r.right, r.bottom};
@@ -566,9 +624,51 @@ class Viewer {
         }
     }
 
+    void discardPrefetch() {
+        if (prepared) {
+            standby->queue.submit({});
+            prepared.reset();
+        }
+    }
+    void prepareNextSlide() {
+        if (!playing || settingsOpen || scanning || files.size() < 2 || IsIconic(window)
+            || (!hasImage() && error.empty())) {
+            discardPrefetch();
+            return;
+        }
+        RECT view = viewport();
+        DecodeJob target{adjacentPath(1), unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
+        if (prepared && prepared->path == target.path && prepared->width == target.width && prepared->height == target.height)
+            return;
+        try {
+            if (!standby->thread.joinable()) standby->thread = std::thread(&Viewer::decodeLoop, this, standby);
+            target.prefetch = true;
+            prepared = target;
+            standby->queue.submit(std::move(target));
+        } catch (const std::system_error&) {
+            // Foreground viewing continues if the system cannot start an optional worker.
+            discardPrefetch();
+        }
+    }
+    std::optional<Decoded> takePrepared(const DecodeJob& target) {
+        if (!prepared || prepared->path != target.path || prepared->width != target.width || prepared->height != target.height)
+            return std::nullopt;
+        auto frame = standby->queue.collect();
+        if (!frame || !frame->stamp || frame->image.pixels.empty() || !(frame->stamp == fileStamp(target.path))
+            || frame->image.pixels.capacity() > prefetchAllowance(frame->stamp->bytes))
+            return std::nullopt;
+        // The decoder stays on its original COM worker, already positioned at frame 2.
+        // Revoke any posted or unfinished work from the previously displayed image.
+        std::swap(active, standby);
+        standby->queue.submit({});
+        prepared.reset();
+        return frame;
+    }
     void scheduleSlide() {
         KillTimer(window, slideTimer);
-        if (playing && !settingsOpen) SetTimer(window, slideTimer, seconds * 1000U, nullptr);
+        prepareNextSlide();
+        if (playing && !settingsOpen && (hasImage() || !error.empty()))
+            SetTimer(window, slideTimer, seconds * 1000U, nullptr);
     }
     void updateFullscreen() {
         const bool enter = playing && fullscreenSlideshow;
@@ -585,7 +685,7 @@ class Viewer {
                 (windowedStyle & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP);
             const RECT& r = monitor.rcMonitor;
             SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
-            scaleTo(Scale::fit);
+            scaleTo(Scale::automatic);
         } else {
             SetWindowLongPtrW(window, GWL_STYLE, windowedStyle);
             SetWindowPlacement(window, &beforeFullscreen);
@@ -594,6 +694,7 @@ class Viewer {
             fullscreen = false;
             for (HWND button : buttons) ShowWindow(button, SW_SHOWNA);
             layout();
+            updateScaleTip();
         }
         InvalidateRect(window, nullptr, FALSE);
     }
@@ -605,7 +706,7 @@ class Viewer {
         InvalidateRect(buttons[2], nullptr, FALSE);
         scheduleSlide();
     }
-    void load(const std::wstring& selected) {
+    void load(const std::wstring& selected, bool slideTransition = false) {
         if (selected.empty()) return;
         std::error_code ec;
         auto absolute = fs::absolute(selected, ec).lexically_normal();
@@ -619,7 +720,12 @@ class Viewer {
             deferredSteps = 0;
             scan.submit(directory);
         }
-        SetWindowTextW(window, (absolute.filename().wstring() + L" | IV-Lite").c_str());
+        RECT view = viewport();
+        request = {path, unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
+        auto warmed = takePrepared(request);
+        discardPrefetch();
+        holdSlideSurface = slideTransition && !warmed && hasImage() && canvas.valid;
+        if (!holdSlideSurface) SetWindowTextW(window, (absolute.filename().wstring() + L" | IV-Lite").c_str());
         KillTimer(window, frameTimer);
         KillTimer(window, slideTimer);
         KillTimer(window, detailTimer);
@@ -635,13 +741,12 @@ class Viewer {
         upcoming.reset();
         deadline = 0;
         animated = false;
-        scale = Scale::fit;
+        scale = Scale::automatic;
         updateScaleTip();
         offsetX = offsetY = 0;
         error.clear();
-        RECT view = viewport();
-        request = {path, unsigned(std::max(1L, view.right)), unsigned(view.bottom), false};
-        decode.submit(request);
+        if (warmed) present(std::move(*warmed));
+        else active->queue.submit(request);
         InvalidateRect(window, nullptr, FALSE);
     }
     void openPicker() {
@@ -659,7 +764,17 @@ class Viewer {
             load(selected.c_str());
         } else scheduleSlide();
     }
-    void navigate(int steps) {
+    std::wstring adjacentPath(int steps) const {
+        auto name = fs::path(path).filename().wstring();
+        auto it = std::find(files.begin(), files.end(), name);
+        if (it == files.end())
+            it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return _wcsicmp(f.c_str(), name.c_str()) == 0; });
+        auto count = static_cast<std::ptrdiff_t>(files.size());
+        auto index = (it == files.end() ? (steps > 0 ? -1 : 0) : (it - files.begin()));
+        index = ((index + steps) % count + count) % count;
+        return (fs::path(directory) / files[static_cast<size_t>(index)]).wstring();
+    }
+    void navigate(int steps, bool slideTransition = false) {
         if (scanning) {
             deferredSteps = std::clamp(deferredSteps + steps, -10000, 10000);
             return;
@@ -668,14 +783,7 @@ class Viewer {
             scheduleSlide();
             return;
         }
-        auto name = fs::path(path).filename().wstring();
-        auto it = std::find(files.begin(), files.end(), name);
-        if (it == files.end())
-            it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return _wcsicmp(f.c_str(), name.c_str()) == 0; });
-        auto count = static_cast<std::ptrdiff_t>(files.size());
-        auto index = (it == files.end() ? (steps > 0 ? -1 : 0) : (it - files.begin()));
-        index = ((index + steps) % count + count) % count;
-        load((fs::path(directory) / files[static_cast<size_t>(index)]).wstring());
+        load(adjacentPath(steps), slideTransition);
     }
     bool requestTile() {
         const RECT view = viewport();
@@ -711,7 +819,7 @@ class Viewer {
         if (uint64_t(area.width)*area.height > 64ULL*1024*1024) return false;
         tileRequest = DecodeJob{path, unsigned(std::max(1.0, std::ceil(area.width*sampling))),
             unsigned(std::max(1.0, std::ceil(area.height*sampling))), false, area};
-        decode.submit(*tileRequest);
+        active->queue.submit(*tileRequest);
         return true;
     }
     void detail() {
@@ -738,7 +846,7 @@ class Viewer {
         upcoming.reset();
         deadline = 0;
         request = {path, width, height, false};
-        decode.submit(request);
+        active->queue.submit(request);
     }
     void scaleTo(Scale mode, double value = 1, const POINT* pivot = nullptr) {
         if (!hasImage()) return;
@@ -763,10 +871,7 @@ class Viewer {
         canvas.valid = false;
         shown = std::move(result.image);
         animated = result.animated;
-        if (first && animated) {
-            scale = Scale::actual;
-            updateScaleTip();
-        }
+        if (first) updateScaleTip();
         clampPan();
         RECT view = viewport();
         InvalidateRect(window, &view, FALSE);
@@ -780,12 +885,16 @@ class Viewer {
             SetTimer(window, frameTimer, delay, nullptr);
             auto next = request;
             next.advance = true;
-            decode.submit(std::move(next));
+            active->queue.submit(std::move(next));
         }
     }
     void frameReady() {
-        auto result = decode.collect();
+        auto result = active->queue.collect();
         if (!result) return;
+        if (holdSlideSurface) {
+            holdSlideSurface = false;
+            SetWindowTextW(window, (fs::path(path).filename().wstring() + L" | IV-Lite").c_str());
+        }
         if (result->area) {
             if (!tileRequest) return;
             tileTargetWidth = tileRequest->width;
@@ -945,7 +1054,7 @@ class Viewer {
             DragAcceptFiles(window, TRUE);
             updater.attach(window, updateMessage);
             SetTimer(window, updateTimer, 2000, nullptr);
-            decoderThread = std::thread(&Viewer::decodeLoop, this);
+            active->thread = std::thread(&Viewer::decodeLoop, this, active);
             scannerThread = std::thread(&Viewer::scanLoop, this);
             return 0;
         }
@@ -981,6 +1090,11 @@ class Viewer {
             return 0;
         }
         case WM_SIZE:
+            if (playing) {
+                discardPrefetch();
+                KillTimer(window, prefetchTimer);
+                if (wp != SIZE_MINIMIZED) SetTimer(window, prefetchTimer, 120, nullptr);
+            }
             if (wp != SIZE_MINIMIZED) {
                 layout();
                 InvalidateRect(window, nullptr, FALSE);
@@ -1036,7 +1150,9 @@ class Viewer {
         case WM_MOUSEWHEEL: {
             if (hasImage()) {
                 const double delta = double(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
-                const double next = std::clamp(zoom() * std::pow(1.2, delta), minimumZoom(), 3.0);
+                const double current = zoom();
+                const double next = std::clamp(current * std::pow(1.2, delta), minimumZoom(), 3.0);
+                if (next == current) return 0;
                 POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
                 ScreenToClient(window, &p);
                 Scale mode = Scale::custom;
@@ -1068,6 +1184,7 @@ class Viewer {
                 files = std::move(*items);
                 scanning = false;
                 if (deferredSteps) navigate(std::exchange(deferredSteps, 0));
+                else prepareNextSlide();
             }
             return 0;
         case WM_TIMER:
@@ -1086,7 +1203,10 @@ class Viewer {
                 } else deadline = 0;
             } else if (wp == slideTimer) {
                 KillTimer(window, slideTimer);
-                if (playing && !settingsOpen) navigate(1);
+                if (playing && !settingsOpen) navigate(1, true);
+            } else if (wp == prefetchTimer) {
+                KillTimer(window, prefetchTimer);
+                prepareNextSlide();
             } else if (wp == detailTimer) {
                 KillTimer(window, detailTimer);
                 detail();
@@ -1095,7 +1215,7 @@ class Viewer {
         case WM_DESTROY:
             if (trackWindowState) writeSetting(L"Maximized", windowedMaximized);
             updater.stop();
-            decode.stop();
+            for (auto& lane : lanes) lane.queue.stop();
             scan.stop();
             PostQuitMessage(0);
             return 0;
@@ -1136,8 +1256,9 @@ class Viewer {
     }
 public:
     ~Viewer() {
-        decode.stop(); scan.stop();
-        if (decoderThread.joinable()) decoderThread.join();
+        scan.stop();
+        for (auto& lane : lanes) lane.queue.stop();
+        for (auto& lane : lanes) if (lane.thread.joinable()) lane.thread.join();
         if (scannerThread.joinable()) scannerThread.join();
         if (font) DeleteObject(font);
         if (heading) DeleteObject(heading);

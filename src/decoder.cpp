@@ -56,7 +56,10 @@ uint64_t availableMemory() {
              ? std::min(memory.ullAvailPhys, memory.ullAvailPageFile)
              : 1024ull * 1024 * 1024;
 }
-Size fit(Size source, Size target) {
+bool withinBudget(Size s, uint64_t bytes) {
+  return !bytes || uint64_t(s.w) * s.h <= bytes / 4;
+}
+Size fit(Size source, Size target, uint64_t maxFrameBytes = 0) {
   require(source.w && source.h, "Empty image dimensions.");
   // Reserve room for the displayed frame, the worker, the compositor and the
   // codec.
@@ -66,8 +69,10 @@ Size fit(Size source, Size target) {
                                  double(std::max(1u, target.h)) / source.h,
                                  std::sqrt(pixelBudget / source.w / source.h),
                                  32768.0 / std::max(source.w, source.h)});
-  return {std::max(1u, unsigned(source.w * scale + .5)),
-          std::max(1u, unsigned(source.h * scale + .5))};
+  Size output{std::max(1u, unsigned(source.w * scale + .5)),
+              std::max(1u, unsigned(source.h * scale + .5))};
+  require(withinBudget(output, maxFrameBytes), "Frame exceeds the prefetch budget.");
+  return output;
 }
 size_t length(Size s) { return size_t(s.w) * s.h * 4; }
 Size swapped(Size s, bool swap) { return swap ? Size{s.h, s.w} : s; }
@@ -146,9 +151,9 @@ class Canvas {
 public:
   Size source{}, output{};
   Bytes pixels;
-  void init(Size s, Size target) {
+  void init(Size s, Size target, uint64_t maxFrameBytes) {
     source = s;
-    output = fit(s, target);
+    output = fit(s, target, maxFrameBytes);
     pixels.assign(length(output), 0);
   }
   Rect rect(unsigned x, unsigned y, unsigned w, unsigned h) const {
@@ -303,6 +308,7 @@ class WicDecoder final : public Decoder {
   ComPtr<IWICImagingFactory> factory;
   ComPtr<IWICBitmapDecoder> decoder;
   Size target;
+  uint64_t maxFrameBytes;
   unsigned count = 1, index = 0, disposal = 0;
   Rect previous{};
   Canvas canvas;
@@ -311,7 +317,8 @@ class WicDecoder final : public Decoder {
   bool gif = false, icon = false;
 
 public:
-  WicDecoder(const std::wstring &path, Size goal, bool nativeAnimation) : target(goal) {
+  WicDecoder(const std::wstring &path, Size goal, bool nativeAnimation, uint64_t budget)
+      : target(goal), maxFrameBytes(budget) {
     openWic(path, factory, decoder);
     GUID format{};
     check(decoder->GetContainerFormat(&format));
@@ -326,7 +333,7 @@ public:
       check(decoder->GetMetadataQueryReader(&meta));
       canvas.init({number(meta.Get(), L"/logscrdesc/Width"),
                    number(meta.Get(), L"/logscrdesc/Height")},
-                  nativeAnimation && count > 1 ? nativeTarget : target);
+                  nativeAnimation && count > 1 ? nativeTarget : target, maxFrameBytes);
       if (number(meta.Get(), L"/logscrdesc/GlobalColorTableFlag")) {
         ComPtr<IWICPalette> palette;
         WICColor colors[256]{};
@@ -372,7 +379,19 @@ public:
     if (!gif) {
       unsigned orientation = wicOrientation(meta.Get());
       Size out =
-          fit({w, h}, swapped(target, orientation >= 5 && orientation <= 8));
+          fit({w, h}, swapped(target, orientation >= 5 && orientation <= 8), maxFrameBytes);
+      if (!withinBudget({w, h}, maxFrameBytes)) {
+        // A baseline JPEG may decode a reduced image directly. For other large
+        // sources, defer to the foreground rather than risking a full-image workspace.
+        ComPtr<IWICJpegFrameDecode> jpeg;
+        ComPtr<IWICBitmapSourceTransform> transform;
+        WICJpegFrameHeader header{};
+        Size reduced = out;
+        require(SUCCEEDED(frame.As(&jpeg)) && SUCCEEDED(jpeg->GetFrameHeader(&header)) &&
+                    header.ScanType == WICJpegScanTypeInterleaved && SUCCEEDED(frame.As(&transform)) &&
+                    SUCCEEDED(transform->GetClosestSize(&reduced.w, &reduced.h)) && withinBudget(reduced, maxFrameBytes),
+                "WIC source exceeds the prefetch budget.");
+      }
       out = wicPreview(factory.Get(), frame.Get(), out, f.pixels);
       f.width = out.w;
       f.height = out.h;
@@ -381,6 +400,7 @@ public:
       f.delayMs = 0;
       orient(f, orientation);
     } else {
+      require(withinBudget({w, h}, maxFrameBytes), "GIF source frame exceeds the prefetch budget.");
       const auto fill = number(meta.Get(), L"/grctlext/TransparencyFlag")
                             ? std::array<unsigned char, 4>{}
                             : background;
@@ -481,7 +501,7 @@ class WebDecoder final : public Decoder {
   bool clearPrevious = false;
 
 public:
-  WebDecoder(const std::wstring &path, Size target, bool nativeAnimation) : file(path) {
+  WebDecoder(const std::wstring &path, Size target, bool nativeAnimation, uint64_t maxFrameBytes) : file(path) {
     WebPData data{file.data, file.size};
     demux.reset(WebPDemux(&data));
     require(demux != nullptr, "Invalid WebP container.");
@@ -494,12 +514,14 @@ public:
     }
     source = {WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_WIDTH),
               WebPDemuxGetI(demux.get(), WEBP_FF_CANVAS_HEIGHT)};
+    // WebP lossless and alpha decoding can need native-sized work buffers.
+    require(withinBudget(source, maxFrameBytes), "WebP source exceeds the prefetch budget.");
     target = swapped(target, orientation >= 5);
     if (WebPDemuxGetI(demux.get(), WEBP_FF_FORMAT_FLAGS) & ANIMATION_FLAG) {
-      canvas.init(source, nativeAnimation && count > 1 ? nativeTarget : target);
+      canvas.init(source, nativeAnimation && count > 1 ? nativeTarget : target, maxFrameBytes);
       out = canvas.output;
     } else
-      out = fit(source, target);
+      out = fit(source, target, maxFrameBytes);
   }
   bool animated() const noexcept override { return count > 1; }
   bool next(Frame &f) override {
@@ -543,21 +565,38 @@ public:
 class AvifDecoder final : public Decoder {
   Mapping file;
   Size target;
+  uint64_t maxFrameBytes;
   std::unique_ptr<avifDecoder, decltype(&avifDecoderDestroy)> decoder{
       avifDecoderCreate(), &avifDecoderDestroy};
 
 public:
-  AvifDecoder(const std::wstring &path, Size goal, bool nativeAnimation) : file(path), target(goal) {
+  AvifDecoder(const std::wstring &path, Size goal, bool nativeAnimation, uint64_t budget)
+      : file(path), target(goal), maxFrameBytes(budget) {
     require(decoder != nullptr, "Could not initialize AVIF decoder.");
     decoder->maxThreads = 2;
     decoder->ignoreExif = AVIF_TRUE;
     decoder->ignoreXMP = AVIF_TRUE;
     // AV1 must decode reference YUV surfaces even for a small preview.
+    const uint64_t memory = availableMemory();
     decoder->imageSizeLimit = static_cast<uint32_t>(std::clamp<uint64_t>(
-        availableMemory() / 32, 1048576, 64ull * 1024 * 1024));
+        memory / 32, 1048576, 64ull * 1024 * 1024));
+    if (maxFrameBytes) {
+      // The cache reserves working space beyond the stored BGRA raster. Give
+      // AV1 references at most four frame budgets, 128 MiB or 1/8 of free RAM.
+      const uint64_t workBytes = std::min(memory / 8, std::min<uint64_t>(maxFrameBytes, 32ull * 1024 * 1024) * 4);
+      const uint64_t sourceLimit = workBytes / 32;
+      require(sourceLimit > 0, "AVIF source exceeds the prefetch budget.");
+      decoder->imageSizeLimit = static_cast<uint32_t>(std::min<uint64_t>(decoder->imageSizeLimit, sourceLimit));
+    }
     decoder->imageCountLimit = 100000;
     checkAvif(avifDecoderSetIOMemory(decoder.get(), file.data, file.size));
     checkAvif(avifDecoderParse(decoder.get()));
+    if (maxFrameBytes) {
+      const auto* image = decoder->image;
+      require(image && image->width && image->height &&
+                  uint64_t(image->width) * image->height <= decoder->imageSizeLimit,
+              "AVIF source exceeds the prefetch budget.");
+    }
     if (nativeAnimation && decoder->imageCount > 1) target = nativeTarget;
   }
   bool animated() const noexcept override { return decoder->imageCount > 1; }
@@ -587,7 +626,7 @@ public:
                                 : 0u;
     const unsigned orientation = orientations[mirror][rotation];
     Size out =
-        fit({crop.width, crop.height}, swapped(target, orientation >= 5));
+        fit({crop.width, crop.height}, swapped(target, orientation >= 5), maxFrameBytes);
     std::unique_ptr<avifImage, decltype(&avifImageDestroy)> view(
         avifImageCreateEmpty(), &avifImageDestroy);
     require(view != nullptr, "Could not allocate AVIF image.");
@@ -628,14 +667,14 @@ std::wstring extension(const std::wstring &path) {
 
 std::unique_ptr<Decoder> Decoder::open(const std::wstring &path,
                                        unsigned targetWidth,
-                                       unsigned targetHeight, bool nativeAnimation) {
+                                       unsigned targetHeight, bool nativeAnimation, uint64_t maxFrameBytes) {
   const auto ext = extension(path);
   const Size target{targetWidth, targetHeight};
   if (ext == L".webp")
-    return std::make_unique<WebDecoder>(path, target, nativeAnimation);
+    return std::make_unique<WebDecoder>(path, target, nativeAnimation, maxFrameBytes);
   if (ext == L".avif" || ext == L".avifs")
-    return std::make_unique<AvifDecoder>(path, target, nativeAnimation);
-  return std::make_unique<WicDecoder>(path, target, nativeAnimation);
+    return std::make_unique<AvifDecoder>(path, target, nativeAnimation, maxFrameBytes);
+  return std::make_unique<WicDecoder>(path, target, nativeAnimation, maxFrameBytes);
 }
 
 bool Decoder::region(const std::wstring &path, Region area, unsigned targetWidth,

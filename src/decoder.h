@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,9 +23,10 @@ struct Frame {
 class Decoder {
 public:
   virtual ~Decoder() = default;
+  // An optional prefetch budget rejects oversized rasters before allocation.
   static std::unique_ptr<Decoder>
   open(const std::wstring &path, unsigned targetWidth, unsigned targetHeight,
-       bool nativeAnimation = false);
+       bool nativeAnimation = false, uint64_t maxFrameBytes = 0);
   // Read a detail tile on a COM-initialized worker. A false result leaves the
   // caller's preview intact if the codec cannot supply this region.
   static bool region(const std::wstring &path, Region area, unsigned targetWidth,

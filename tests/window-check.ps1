@@ -92,13 +92,13 @@ public static class IvWindowCheck {
         return true;
     }
 
-    static int RenderedWidth(IntPtr h, int rgb) {
+    static int[] RenderedSize(IntPtr h, int rgb) {
         // Match the viewer's physical pixels even when the runner uses display scaling.
         var previousDpi = SetThreadDpiAwarenessContext((IntPtr)(-4));
         IntPtr dc = IntPtr.Zero, bitmap = IntPtr.Zero, old = IntPtr.Zero;
         try {
             Rect r;
-            if (!GetClientRect(h, out r) || r.right < 1 || r.bottom < 1) return 0;
+            if (!GetClientRect(h, out r) || r.right < 1 || r.bottom < 1) return new int[2];
             dc = CreateCompatibleDC(IntPtr.Zero);
             var info = new BitmapInfo {
                 size = (uint)Marshal.SizeOf(typeof(BitmapInfo)), width = r.right, height = -r.bottom,
@@ -119,12 +119,12 @@ public static class IvWindowCheck {
                 run = IsFixtureColor(pixel, rgb) ? run + 1 : 0;
                 if (run > longest) { longest = run; midY = y - run / 2; }
             }
-            if (longest < 3) return 0;
+            if (longest < 3) return new int[2];
             var row = new int[r.right];
             Marshal.Copy(IntPtr.Add(pixels, checked(midY * r.right * 4)), row, 0, row.Length);
             int width = 0;
             for (int x = 0; x < row.Length; x++) if (IsFixtureColor(row[x], rgb)) width++;
-            return width;
+            return new int[] { width, longest };
         } finally {
             if (old != IntPtr.Zero) SelectObject(dc, old);
             if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
@@ -133,15 +133,16 @@ public static class IvWindowCheck {
         }
     }
 
-    public static int PixelWidth(IntPtr h, int rgb) {
+    public static int[] PixelSize(IntPtr h, int rgb) {
         // PrintWindow is synchronous. Bound the probe so an unresponsive viewer fails CI.
-        var capture = Task.Run(() => RenderedWidth(h, rgb));
+        var capture = Task.Run(() => RenderedSize(h, rgb));
         if (!capture.Wait(5000)) throw new TimeoutException("Viewer timed out rendering its client area.");
         return capture.Result;
     }
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr h);
+    public static int PixelWidth(IntPtr h, int rgb) { return PixelSize(h, rgb)[0]; }
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")]
@@ -187,6 +188,24 @@ function Wait-RedWidth([int] $Width, [string] $State) {
         [Math]::Abs([IvWindowCheck]::PixelWidth($window, 0xEC2143) - $Width) -le 2
     }
 }
+function Wait-FittedStrip([int] $Rgb, [bool] $Vertical) {
+    Wait-For '4096 x 80 strip fitted without cropping' {
+        $size = [IvWindowCheck]::PixelSize($window, $Rgb)
+        $long, $short = if ($Vertical) { $size[1], $size[0] } else { $size[0], $size[1] }
+        $long -gt 200 -and $short -lt 78 -and [Math]::Abs($short - $long * 80 / 4096) -le 2
+    }
+}
+function Open-Exclusive([string] $File) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try { return [IO.File]::Open($File, 'Open', 'Read', 'None') }
+        catch {
+            if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 32) { throw }
+            Start-Sleep -Milliseconds 30
+        }
+    } while ($deadline.ElapsedMilliseconds -lt 2000)
+    throw "Could not acquire exclusive read guard for $File."
+}
 function Press-Key([int] $Key) {
     [IvWindowCheck]::Post($window, 0x0100, $Key) # WM_KEYDOWN
     [IvWindowCheck]::Post($window, 0x0101, $Key) # WM_KEYUP
@@ -204,6 +223,8 @@ try {
     $album = (New-Item -ItemType Directory -Path (Join-Path $area 'sample album')).FullName
     Copy-Item (Join-Path $sourceFixtures 'still.png') (Join-Path $album '1.png')
     Copy-Item (Join-Path $sourceFixtures 'motion.webp') (Join-Path $album '2.webp')
+    Copy-Item (Join-Path $sourceFixtures 'wide.png') (Join-Path $album '4-wide.png')
+    Copy-Item (Join-Path $sourceFixtures 'tall-motion.gif') (Join-Path $album '6-tall.gif')
     Copy-Item (Join-Path $sourceFixtures 'still.avif') (Join-Path $album '10.avif')
 
     Copy-Item (Join-Path $sourceFixtures 'large.jpg') (Join-Path $album '11.jpg')
@@ -241,7 +262,13 @@ try {
     }
     Press-Key 0x27 # Wrap from the last natural-sort entry to the first.
     Wait-Title '1.png'
-    Wait-RedWidth 96 'initial fit'
+    Wait-RedWidth 32 'small PNG opens at 100 percent'
+    [IvWindowCheck]::Post($window, 0x020A, (120 -shl 16))
+    Wait-RedWidth 38 'first still-image wheel detent'
+    [IvWindowCheck]::Post($window, 0x020A, (120 -shl 16))
+    Wait-RedWidth 46 'second still-image wheel detent'
+    [IvWindowCheck]::Post($window, 0x020A, (-120 -shl 16))
+    Wait-RedWidth 38 'reversed still-image wheel detent'
     Press-Key 0x26 # Up selects actual size even for a small image.
     Wait-RedWidth 32 'actual size'
     Press-Key 0x28
@@ -253,7 +280,7 @@ try {
     [IvWindowCheck]::Post($window, 0x020A, (2400 -shl 16)) # 20 forward wheel detents
     Wait-RedWidth 96 'wheel zoom capped at 3x'
     [IvWindowCheck]::Post($window, 0x020A, (-2400 -shl 16))
-    Wait-RedWidth 96 'wheel zoom clamped at fit'
+    Wait-RedWidth 32 'wheel zoom clamped at 100 percent for a small still'
 
     Press-Key 0x27
     Wait-Title '2.webp'
@@ -269,20 +296,76 @@ try {
     Wait-RedWidth 96 'actual-size button fits animation'
 
     Press-Key 0x27
-    Wait-Title '10.avif'
-    Press-Key 0x25 # left
-    Wait-Title '2.webp'
-    Click-Control 202
-    Wait-Title '1.png'
+    Wait-Title '4-wide.png'
+    Wait-FittedStrip 0x16B1BF $false # Only the width exceeds the viewport.
+    Press-Key 0x27
+    Wait-Title '6-tall.gif'
+    Wait-FittedStrip 0xD76925 $true # Only the height of this animation exceeds the viewport.
+    Press-Key 0x26
+    Wait-For 'tall animation at actual size' { [IvWindowCheck]::PixelWidth($window, 0xD76925) -ge 78 }
+    Press-Key 0x28
+    Wait-FittedStrip 0xD76925 $true
     Click-Control 204
-    Wait-Title '2.webp'
+    Wait-Title '10.avif'
+    Click-Control 202
+    Wait-Title '6-tall.gif'
+    Click-Control 204
+    Wait-Title '10.avif'
+    Press-Key 0x27
+    Wait-Title '11.jpg'
+    Wait-For 'large JPEG visible before playback' { [IvWindowCheck]::PixelWidth($window, 0x4693FD) -gt 100 }
 
     $playLabel = [IvWindowCheck]::Text($controls[203])
     Click-Control 203
     Wait-For 'slideshow pause control' { [IvWindowCheck]::Text($controls[203]) -cne $playLabel }
-    Wait-Title '10.avif' 35000 # Longest supported interval is 30 seconds.
+    # Let the 95-byte PNG decode during the current slide, then prevent any new data opens.
+    # Fresh pixels while this guard is held prove that a decoded successor was available.
+    Start-Sleep -Milliseconds 600
+    $guard = Open-Exclusive (Join-Path $album '1.png')
+    try {
+        if ([IvWindowCheck]::Text($window) -cne '11.jpg | IV-Lite') { throw 'Guard installed after slide changed.' }
+        Wait-Title '1.png' 35000 # Natural-order wrap from 11.jpg.
+        Wait-RedWidth 32 'prefetched static pixels despite denied reopens'
+    } finally { $guard.Dispose() }
+
+    # The prefetched WebP decoder keeps a read mapping that denies write access.
+    # This read-only test of the sharing mode never writes to the fixture.
+    Start-Sleep -Milliseconds 250
+    Wait-For 'upcoming WebP opened during the preceding PNG slide' {
+        if ([IvWindowCheck]::Text($window) -cne '1.png | IV-Lite') { throw 'Animation was opened too late.' }
+        try {
+            $probe = [IO.File]::Open((Join-Path $album '2.webp'), 'Open', 'Write', 'ReadWrite, Delete')
+            $probe.Dispose()
+            return $false
+        } catch {
+            if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 32) { throw }
+            return $true
+        }
+    }
+    Wait-Title '2.webp' 35000
+    Wait-For 'green frame after cached animated handoff' { [IvWindowCheck]::PixelWidth($window, 0x19C553) -ge 30 }
+    Wait-RedWidth 32 'cached animation continues looping'
+
+    # Change the next already-warmed candidate inside the disposable album.
+    $candidate = Join-Path $album '4-wide.png'
+    $before = Get-Item -LiteralPath $candidate
+    $oldLength = $before.Length
+    $oldTime = $before.LastWriteTimeUtc
+    [IO.File]::Copy((Join-Path $sourceFixtures 'replacement.png'), $candidate, $true)
+    [IO.File]::SetLastWriteTimeUtc($candidate, $oldTime.AddSeconds(30))
+    $changed = Get-Item -LiteralPath $candidate
+    if ($changed.Length -eq $oldLength -or $changed.LastWriteTimeUtc -eq $oldTime) { throw 'Replacement stamp unchanged.' }
+    if ([IvWindowCheck]::Text($window) -cne '2.webp | IV-Lite') { throw 'File was replaced after transition.' }
+    Wait-Title '4-wide.png' 35000
+    Wait-For 'updated pixels after replacing prefetched file' {
+        [Math]::Abs([IvWindowCheck]::PixelWidth($window, 0xFDC52D) - 39) -le 2
+    }
     Click-Control 203
     Wait-For 'slideshow play control' { [IvWindowCheck]::Text($controls[203]) -ceq $playLabel }
+    Press-Key 0x27
+    Wait-Title '6-tall.gif'
+    Press-Key 0x27
+    Wait-Title '10.avif'
 
     Click-Control 205
     Wait-For 'settings window' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -ne [IntPtr]::Zero }
@@ -353,7 +436,7 @@ try {
     }
     [IvWindowCheck]::Post($window, 0x0010, 0)
     if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Viewer did not exit normally.' }
-    Write-Host 'Animation scaling and playback, actual-size toggle, update button and remembered maximize/restore states verified.'
+    Write-Host 'Initial scale, wheel steps, decoded slideshow cache, animation continuity, replaced file, updates and window-state checks passed.'
 } finally {
     if ($null -ne $process) {
         if (-not $process.HasExited) {

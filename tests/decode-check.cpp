@@ -54,6 +54,21 @@ void testTile(const fs::path& path, iv::Region area, unsigned sourceWidth, unsig
     expect(pixel[2] > 180 && pixel[0] < 100 && pixel[3] == 255, "tile selected wrong source coordinates");
 }
 
+void testPrefetchLimit(const fs::path& path, bool nativeAnimation, unsigned target, uint64_t limit) {
+    const auto file = path.wstring();
+    iv::Frame frame;
+    bool rejected = false;
+    try {
+        auto decoder = iv::Decoder::open(file, target, target, nativeAnimation, limit);
+        decoder->next(frame);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    expect(rejected && frame.pixels.empty(), "prefetch must reject before publishing pixels");
+    auto foreground = iv::Decoder::open(file, target, target, nativeAnimation);
+    expect(foreground->next(frame) && !frame.pixels.empty(), "prefetch rejection affected ordinary decode");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2 || FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 2;
     int result = 0;
@@ -64,6 +79,15 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto* file : {"motion.gif", "motion.webp", "motion.avif"}) {
             test(fixtures / file, 32, 16, 3, 24, 24);
             test(fixtures / file, 32, 16, 3, 24, 24, true, true);
+            testPrefetchLimit(fixtures / file, true, 4, 32 * 16 * 4 - 1);
+        }
+        testPrefetchLimit(fixtures / "still.png", false, 32, 32 * 16 * 4 - 1);
+        // A 1x1 AVIF output fits the cap, but its full AV1 reference planes do not.
+        testPrefetchLimit(fixtures / "still.avif", false, 1, 1024);
+        for (const auto* file : {"motion.gif", "motion.webp", "motion.avif", "still.png"}) {
+            auto speculative = iv::Decoder::open((fixtures / file).wstring(), 32, 32, true, 32 * 16 * 12);
+            iv::Frame frame;
+            expect(speculative->next(frame) && frame.pixels.size() == 32 * 16 * 4, "in-budget prefetch lost native detail");
         }
         test(fixtures / "rotated.jpg", 16, 32, 1, 24, 24);
         test(fixtures / "large.jpg", 8192, 4096, 1, 640, 320, false);
