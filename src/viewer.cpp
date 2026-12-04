@@ -37,7 +37,7 @@
 namespace {
 using namespace Gdiplus;
 namespace fs = std::filesystem;
-constexpr UINT frameMessage = WM_APP + 1, folderMessage = WM_APP + 2, updateMessage = WM_APP + 3;
+constexpr UINT frameMessage = WM_APP + 1, folderMessage = WM_APP + 2, updateMessage = WM_APP + 3, prefetchMessage = WM_APP + 4;
 constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3, updateTimer = 4, prefetchTimer = 5;
 constexpr int actualButton = 201, prevButton = 202, slideButton = 203, nextButton = 204, settingsButton = 205;
 constexpr wchar_t settingsKey[] = L"Software\\IV-Lite";
@@ -100,7 +100,7 @@ public:
         std::lock_guard lock(mutex);
         if (!stopping && current(ticket)) {
             ready = std::move(result);
-            if (message) PostMessageW(window, message, 0, 0);
+            PostMessageW(window, message, 0, 0);
         }
     }
     std::optional<Result> collect() {
@@ -251,7 +251,7 @@ class Viewer {
     DecodeLane* active = &lanes[0];
     DecodeLane* standby = &lanes[1];
     std::optional<DecodeJob> prepared;
-    bool holdSlideSurface{};
+    bool holdSlideSurface{}, waitingForPrefetch{};
     Mailbox<std::wstring, std::vector<std::wstring>> scan;
     std::thread scannerThread;
     static constexpr const wchar_t* className = L"IVLiteViewer";
@@ -345,7 +345,7 @@ class Viewer {
                 }
                 if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                 // A warmed first frame stays in this lane until a slideshow transition.
-                decode.deliver(ticket, std::move(result), window, job.prefetch ? 0 : frameMessage);
+                decode.deliver(ticket, std::move(result), window, job.prefetch ? prefetchMessage : frameMessage);
             }
         }
         if (SUCCEEDED(hr)) CoUninitialize();
@@ -625,6 +625,7 @@ class Viewer {
     }
 
     void discardPrefetch() {
+        waitingForPrefetch = false;
         if (prepared) {
             standby->queue.submit({});
             prepared.reset();
@@ -636,25 +637,29 @@ class Viewer {
             discardPrefetch();
             return;
         }
-        RECT view = viewport();
-        DecodeJob target{adjacentPath(1), unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
-        if (prepared && prepared->path == target.path && prepared->width == target.width && prepared->height == target.height)
-            return;
         try {
+            RECT view = viewport();
+            DecodeJob target{adjacentPath(1), unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
+            if (prepared && prepared->path == target.path && prepared->width == target.width && prepared->height == target.height)
+                return;
             if (!standby->thread.joinable()) standby->thread = std::thread(&Viewer::decodeLoop, this, standby);
             target.prefetch = true;
             prepared = target;
             standby->queue.submit(std::move(target));
-        } catch (const std::system_error&) {
-            // Foreground viewing continues if the system cannot start an optional worker.
+        } catch (const std::exception&) {
+            // An optional worker or request allocation can fail without stopping playback.
             discardPrefetch();
         }
     }
-    std::optional<Decoded> takePrepared(const DecodeJob& target) {
+    std::optional<Decoded> takePrepared(const DecodeJob& target, bool& inFlight) {
         if (!prepared || prepared->path != target.path || prepared->width != target.width || prepared->height != target.height)
             return std::nullopt;
         auto frame = standby->queue.collect();
-        if (!frame || !frame->stamp || frame->image.pixels.empty() || !(frame->stamp == fileStamp(target.path))
+        if (!frame) {
+            inFlight = true;
+            return std::nullopt;
+        }
+        if (!frame->stamp || frame->image.pixels.empty() || !(frame->stamp == fileStamp(target.path))
             || frame->image.pixels.capacity() > prefetchAllowance(frame->stamp->bytes))
             return std::nullopt;
         // The decoder stays on its original COM worker, already positioned at frame 2.
@@ -665,6 +670,7 @@ class Viewer {
         return frame;
     }
     void scheduleSlide() {
+        waitingForPrefetch = false;
         KillTimer(window, slideTimer);
         prepareNextSlide();
         if (playing && !settingsOpen && (hasImage() || !error.empty()))
@@ -711,7 +717,19 @@ class Viewer {
         std::error_code ec;
         auto absolute = fs::absolute(selected, ec).lexically_normal();
         if (ec) absolute = selected;
-        path = absolute.wstring();
+        RECT view = viewport();
+        DecodeJob target{absolute.wstring(), unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
+        bool inFlight = false;
+        auto warmed = takePrepared(target, inFlight);
+        if (slideTransition && inFlight) {
+            // Keep the current image and its clock alive until the prepared first
+            // frame arrives. A slow read is never restarted just because its timer elapsed.
+            waitingForPrefetch = true;
+            return;
+        }
+        discardPrefetch();
+        request = std::move(target);
+        path = request.path;
         auto parent = absolute.parent_path().wstring();
         if (directory != parent) {
             directory = std::move(parent);
@@ -720,10 +738,6 @@ class Viewer {
             deferredSteps = 0;
             scan.submit(directory);
         }
-        RECT view = viewport();
-        request = {path, unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
-        auto warmed = takePrepared(request);
-        discardPrefetch();
         holdSlideSurface = slideTransition && !warmed && hasImage() && canvas.valid;
         if (!holdSlideSurface) SetWindowTextW(window, (absolute.filename().wstring() + L" | IV-Lite").c_str());
         KillTimer(window, frameTimer);
@@ -758,6 +772,7 @@ class Viewer {
         of.lpstrFilter = filter;
         of.lpstrInitialDir = directory.empty() ? nullptr : directory.c_str();
         of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+        waitingForPrefetch = false;
         KillTimer(window, slideTimer);
         if (GetOpenFileNameW(&of)) {
             setPlaying(false);
@@ -1091,6 +1106,8 @@ class Viewer {
         }
         case WM_SIZE:
             if (playing) {
+                if (waitingForPrefetch && !settingsOpen)
+                    SetTimer(window, slideTimer, wp == SIZE_MINIMIZED ? seconds*1000U : 15U, nullptr);
                 discardPrefetch();
                 KillTimer(window, prefetchTimer);
                 if (wp != SIZE_MINIMIZED) SetTimer(window, prefetchTimer, 120, nullptr);
@@ -1179,6 +1196,10 @@ class Viewer {
             break;
         case updateMessage: updateChanged(); return 0;
         case frameMessage: frameReady(); return 0;
+        case prefetchMessage:
+            if (waitingForPrefetch && playing && !settingsOpen && prepared)
+                load(prepared->path, true);
+            return 0;
         case folderMessage:
             if (auto items = scan.collect()) {
                 files = std::move(*items);
