@@ -8,7 +8,7 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 
 | 操作 | 效果 |
 | --- | --- |
-| ← / → | 按文件名自然顺序切换同文件夹图片，首尾循环 |
+| ← / →，或鼠标后退 / 前进侧键 | 按文件名自然顺序切换同文件夹图片，首尾循环 |
 | 滚轮 | 以鼠标位置为中心缩放，最高放大到原图的 3 倍 |
 | ↑ | 100% 显示，拖动可查看其他区域 |
 | “实际大小”按钮 | 在 100% 和适应窗口之间切换 |
@@ -26,7 +26,7 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 
 ## 内存与加载
 
-幻灯片播放期间，查看器会在后台预先解码同一文件夹中按顺序排列的下一张图片。切换时直接显示已准备好的画面；若还在读取，当前图片会继续显示。只缓存下一张，所需内存超出预算时会跳过预读。
+手动浏览时，查看器在后台预读同一文件夹的上一张和下一张；播放幻灯片时只预读下一张。已准备好的图片可直接显示。两个方向共用最多 32 MiB 的预览像素缓存，可用内存较少时会缩减缓存或跳过预读。当前显示的图片和解码器工作内存另计。
 
 首张图解码和目录扫描在不同的后台线程进行。快速翻图会替换待处理任务。预览根据窗口尺寸、可用内存和像素预算解码。放大 JPEG、PNG 等静态图时，查看器按需读取当前视窗内的原始像素。平移期间先保留预览，再补上局部细节。动画逐帧合成，预取下一帧。AVIF 仍需 AV1 解码参考面，输入上限随可用内存调整，最高为 64 Mi 像素。极大且无法安全读取的 Windows 编码图片会尝试使用内嵌缩略图。损坏文件、超过解码器限额的文件或系统资源耗尽时，窗口会显示读取错误，仍可翻到下一张。
 
@@ -38,7 +38,7 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-release
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
-ISCC.exe /DAppVersion=1.3.0 installer/IV-Lite.iss
+ISCC.exe /DAppVersion=1.4.0 installer/IV-Lite.iss
 ```
 
 GitHub Actions 在 Windows 上构建安装包，实际安装后测试窗口、文件关联注册和卸载。版本标签通过测试后，工作流将安装包（IV-Lite.exe）、SHA-256 和第三方许可声明上传到 GitHub Releases，并部署下载页。

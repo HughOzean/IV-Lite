@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(IV-Lite VERSION 1.3.0 LANGUAGES CXX RC)
+project(IV-Lite VERSION 1.4.0 LANGUAGES CXX RC)
 
 if(NOT WIN32)
   message(FATAL_ERROR "IV-Lite targets Windows 10 and 11.")
@@ -47,6 +47,9 @@ if(MSVC)
 endif()
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(prefetch-budget-check tests/prefetch-budget-check.cpp)
+  target_include_directories(prefetch-budget-check PRIVATE src)
+  add_test(NAME prefetch-budget COMMAND prefetch-budget-check)
   add_executable(update-check tests/update-check.cpp src/updater.cpp)
   target_include_directories(update-check PRIVATE src)
   # Exercise the complete update path against the current public release.

@@ -14,6 +14,7 @@
 #include <shlwapi.h>
 
 #include "decoder.h"
+#include "prefetch-budget.h"
 #include "settings.h"
 #include "updater.h"
 #include <ctime>
@@ -38,7 +39,7 @@ namespace {
 using namespace Gdiplus;
 namespace fs = std::filesystem;
 constexpr UINT frameMessage = WM_APP + 1, folderMessage = WM_APP + 2, updateMessage = WM_APP + 3, prefetchMessage = WM_APP + 4;
-constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3, updateTimer = 4, prefetchTimer = 5;
+constexpr UINT_PTR frameTimer = 1, slideTimer = 2, detailTimer = 3, updateTimer = 4, prefetchTimer = 5, cacheTrimTimer = 6;
 constexpr int actualButton = 201, prevButton = 202, slideButton = 203, nextButton = 204, settingsButton = 205;
 constexpr wchar_t settingsKey[] = L"Software\\IV-Lite";
 constexpr wchar_t filter[] =
@@ -122,7 +123,7 @@ struct DecodeJob {
     unsigned width{}, height{};
     bool advance{};
     std::optional<iv::Region> area;
-    bool prefetch{};
+    unsigned prefetchSlots{};
 };
 struct FileStamp {
     uint64_t bytes{}, written{}, created{};
@@ -139,28 +140,23 @@ std::optional<FileStamp> fileStamp(const std::wstring& path) {
         as64(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime),
         as64(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime)};
 }
-uint64_t prefetchAllowance(uint64_t fileSize) {
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (!GlobalMemoryStatusEx(&memory)) return 0;
-    constexpr uint64_t mib = 1024 * 1024;
-    const uint64_t available = std::min(memory.ullAvailPhys, memory.ullAvailPageFile);
-    // Leave headroom for the visible image, compressed input, codec state and
-    // animation composition, including the next animation frame on the active lane.
-    if (available <= 128*mib || fileSize > (available - 128*mib)/4) return 0;
-    return std::min<uint64_t>(32*mib, (available - 128*mib - fileSize)/16);
-}
 struct Decoded {
     iv::Frame image;
     bool animated{};
     std::wstring error;
     std::optional<iv::Region> area;
     std::optional<FileStamp> stamp;
+    std::shared_ptr<iv::PrefetchReservation> reservation;
 };
 struct DecodeLane {
     Mailbox<DecodeJob, Decoded> queue;
     std::thread thread;
+    // Only the window thread owns these keys and moved, previously displayed stills.
+    std::optional<DecodeJob> target;
+    std::optional<Decoded> retained;
     void discard() {
+        target.reset();
+        retained.reset();
         queue.submit({});
         if (thread.joinable()) CancelSynchronousIo(thread.native_handle());
     }
@@ -255,11 +251,13 @@ class Viewer {
     bool scanning{};
     int deferredSteps{};
     DecodeJob request;
-    DecodeLane lanes[2];
+    iv::PrefetchBudget neighborBudget;
+    DecodeLane lanes[3]; // At most one foreground reader and two natural-order neighbors.
     DecodeLane* active = &lanes[0];
-    DecodeLane* standby = &lanes[1];
-    std::optional<DecodeJob> prepared;
-    bool holdSlideSurface{}, waitingForPrefetch{};
+    std::optional<FileStamp> shownStamp;
+    std::wstring pendingPath;
+    bool pendingSlide{}, holdSlideSurface{}, trimTimerArmed{};
+    int lastDirection{1};
     Mailbox<std::wstring, std::vector<std::wstring>> scan;
     std::thread scannerThread;
     static constexpr const wchar_t* className = L"IVLiteViewer";
@@ -305,23 +303,29 @@ class Viewer {
         auto& decode = lane->queue;
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
+            std::shared_ptr<iv::PrefetchReservation> readerReservation;
             std::unique_ptr<iv::Decoder> reader;
             DecodeJob job;
             uint64_t ticket{};
             while (decode.take(job, ticket)) {
-                if (job.path.empty() || !decode.current(ticket)) {
+                if (!job.advance || !decode.current(ticket)) {
                     reader.reset();
+                    readerReservation.reset();
+                }
+                if (job.path.empty() || !decode.current(ticket)) {
                     continue;
                 }
                 Decoded result;
-                const bool background = job.prefetch && SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                const bool background = job.prefetchSlots && SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
                 try {
                     if (FAILED(hr)) throw std::runtime_error("Cannot initialize the Windows imaging services.");
                     uint64_t allowance = 0;
-                    if (job.prefetch) {
-                        result.stamp = fileStamp(job.path);
-                        if (result.stamp) allowance = prefetchAllowance(result.stamp->bytes);
-                        if (!allowance) throw std::runtime_error("Slide exceeds prefetch budget.");
+                    if (!job.advance && !job.area) result.stamp = fileStamp(job.path);
+                    if (job.prefetchSlots) {
+                        if (result.stamp) result.reservation = neighborBudget.acquire(
+                            result.stamp->bytes, iv::availableCacheMemory(), job.prefetchSlots);
+                        if (!result.reservation) throw std::runtime_error("Neighbor exceeds cache budget.");
+                        allowance = result.reservation->limit();
                     }
                     if (job.area) {
                         result.area = job.area;
@@ -335,7 +339,7 @@ class Viewer {
                         reader.reset();
                         reader = iv::Decoder::open(job.path, job.width, job.height, true, allowance);
                     }
-                    if (job.prefetch && !decode.current(ticket))
+                    if (job.prefetchSlots && !decode.current(ticket))
                         throw std::runtime_error("Prefetch superseded.");
                     if (!reader->next(result.image)) {
                         if (!job.advance) throw std::runtime_error("The image has no readable frames.");
@@ -343,19 +347,23 @@ class Viewer {
                         reader = iv::Decoder::open(job.path, job.width, job.height, true);
                         if (!reader->next(result.image)) throw std::runtime_error("Empty animation.");
                     }
-                    if (job.prefetch && (!(result.stamp == fileStamp(job.path)) ||
-                        result.image.pixels.capacity() > prefetchAllowance(result.stamp->bytes)))
-                        throw std::runtime_error("Prefetched image changed or exceeded its budget.");
                     result.animated = reader->animated();
+                    if (!job.advance && (job.prefetchSlots || !result.animated) && result.stamp != std::nullopt
+                        && !(result.stamp == fileStamp(job.path))) result.stamp.reset();
+                    if (job.prefetchSlots && (!result.stamp || !result.reservation->retain(result.image.pixels.capacity(),
+                        result.animated ? result.stamp->bytes : 0, iv::availableCacheMemory())))
+                        throw std::runtime_error("Neighbor changed or exceeded cache budget.");
                     if (!result.animated || !decode.current(ticket)) reader.reset();
+                    else if (job.prefetchSlots) readerReservation = result.reservation;
                 } catch (const std::exception& ex) {
                     reader.reset();
-                    if (!job.prefetch) result.error = errorText(ex.what());
+                    readerReservation.reset();
+                    if (!job.prefetchSlots) result.error = errorText(ex.what());
                     else result = {};
                 }
                 if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-                // A warmed first frame stays in this lane until a slideshow transition.
-                decode.deliver(ticket, std::move(result), window, job.prefetch ? prefetchMessage : frameMessage);
+                // A warmed animation keeps its first frame and decoder on the same lane.
+                decode.deliver(ticket, std::move(result), window, job.prefetchSlots ? prefetchMessage : frameMessage);
             }
         }
         if (SUCCEEDED(hr)) CoUninitialize();
@@ -634,55 +642,112 @@ class Viewer {
         }
     }
 
-    void discardPrefetch() {
-        waitingForPrefetch = false;
-        if (prepared) {
-            standby->discard();
-            prepared.reset();
+    using Neighbors = std::array<std::wstring, 2>;
+    Neighbors neighborPaths(const std::wstring& center) const {
+        if (scanning || files.size() < 2 || fs::path(center).parent_path() != fs::path(directory)) return {};
+        const int direction = playing ? 1 : lastDirection;
+        Neighbors paths{adjacentPath(direction, center), {}};
+        if (!playing && files.size() > 2) paths[1] = adjacentPath(-direction, center);
+        return paths;
+    }
+    DecodeLane* matchingLane(const DecodeJob& target) {
+        for (auto& lane : lanes)
+            if (&lane != active && lane.target && lane.target->path == target.path &&
+                lane.target->width == target.width && lane.target->height == target.height) return &lane;
+        return nullptr;
+    }
+    DecodeLane* freeLane() {
+        for (auto& lane : lanes) if (&lane != active && !lane.target) return &lane;
+        return nullptr;
+    }
+    void pruneNeighbors(const Neighbors& wanted, unsigned width, unsigned height) {
+        for (auto& lane : lanes) {
+            if (&lane == active || !lane.target) continue;
+            const auto& key = *lane.target;
+            if (width != key.width || height != key.height || (key.path != wanted[0] && key.path != wanted[1]))
+                lane.discard();
         }
     }
-    void prepareNextSlide() {
-        if (!playing || settingsOpen || scanning || files.size() < 2 || IsIconic(window)
-            || (!hasImage() && error.empty())) {
-            discardPrefetch();
+    void dropNeighbors() {
+        pruneNeighbors({}, 0, 0);
+        if (trimTimerArmed) {
+            KillTimer(window, cacheTrimTimer);
+            trimTimerArmed = false;
+        }
+    }
+    void prepareNeighbors() {
+        if (settingsOpen || scanning || files.size() < 2 || IsIconic(window) ||
+            (!hasImage() && error.empty())) {
+            dropNeighbors();
             return;
         }
         try {
-            RECT view = viewport();
-            DecodeJob target{adjacentPath(1), unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
-            if (prepared && prepared->path == target.path && prepared->width == target.width && prepared->height == target.height)
-                return;
-            if (!standby->thread.joinable()) standby->thread = std::thread(&Viewer::decodeLoop, this, standby);
-            target.prefetch = true;
-            prepared = target;
-            standby->queue.submit(std::move(target));
+            const auto wanted = neighborPaths(path);
+            const RECT view = viewport();
+            const unsigned w = unsigned(std::max(1L, view.right)), h = unsigned(view.bottom);
+            pruneNeighbors(wanted, w, h);
+            for (const auto& neighbor : wanted) {
+                if (neighbor.empty()) continue;
+                DecodeJob target{neighbor, w, h};
+                if (matchingLane(target)) continue;
+                auto* lane = freeLane();
+                if (!lane) continue;
+                if (!lane->thread.joinable()) lane->thread = std::thread(&Viewer::decodeLoop, this, lane);
+                target.prefetchSlots = wanted[1].empty() ? 1 : 2;
+                lane->target = target;
+                lane->queue.submit(std::move(target));
+            }
+            if (!trimTimerArmed) trimTimerArmed = SetTimer(window, cacheTrimTimer, 4000, nullptr) != 0;
         } catch (const std::exception&) {
-            // An optional worker or request allocation can fail without stopping playback.
-            discardPrefetch();
+            // Allocation or optional worker creation must not interrupt ordinary viewing.
+            dropNeighbors();
         }
     }
+    void retainShown(const std::wstring& previous, const Neighbors& wanted, const DecodeJob& target) {
+        if (animated || !shownStamp || !hasImage() || (previous != wanted[0] && previous != wanted[1])) return;
+        // A downsampled old view must still have enough pixels for the new automatic fit.
+        const double needed = std::min({1.0, double(target.width)/shown.sourceWidth, double(target.height)/shown.sourceHeight});
+        if (shown.width + 1 < needed*shown.sourceWidth || shown.height + 1 < needed*shown.sourceHeight) return;
+        DecodeJob key{previous, target.width, target.height};
+        if (matchingLane(key)) return;
+        auto* lane = freeLane();
+        if (!lane) return;
+        auto ticket = neighborBudget.acquireExact(shown.pixels.capacity(), 0, iv::availableCacheMemory());
+        if (!ticket) return;
+        lane->target = std::move(key);
+        lane->retained.emplace();
+        lane->retained->reservation = std::move(ticket);
+        lane->retained->stamp = shownStamp;
+        lane->retained->image = std::move(shown);
+    }
     std::optional<Decoded> takePrepared(const DecodeJob& target, bool& inFlight) {
-        if (!prepared || prepared->path != target.path || prepared->width != target.width || prepared->height != target.height)
-            return std::nullopt;
-        auto frame = standby->queue.collect();
+        auto* lane = matchingLane(target);
+        if (!lane) return std::nullopt;
+        const bool wasRetained = lane->retained.has_value();
+        auto frame = wasRetained ? std::exchange(lane->retained, std::nullopt) : lane->queue.collect();
         if (!frame) {
             inFlight = true;
             return std::nullopt;
         }
-        if (!frame->stamp || frame->image.pixels.empty() || !(frame->stamp == fileStamp(target.path))
-            || frame->image.pixels.capacity() > prefetchAllowance(frame->stamp->bytes))
+        if (!frame->reservation || !frame->stamp || frame->image.pixels.empty() ||
+            !(frame->stamp == fileStamp(target.path)) || !neighborBudget.withinBudget(iv::availableCacheMemory())) {
+            lane->discard();
             return std::nullopt;
-        // The decoder stays on its original COM worker, already positioned at frame 2.
-        // Revoke any posted or unfinished work from the previously displayed image.
-        std::swap(active, standby);
-        standby->discard();
-        prepared.reset();
+        }
+        frame->reservation->promote();
+        frame->reservation.reset();
+        lane->target.reset();
+        if (!wasRetained) {
+            // Animated readers remain on their owning COM thread, already positioned at frame 2.
+            active->discard();
+            active = lane;
+        }
         return frame;
     }
     void scheduleSlide() {
-        waitingForPrefetch = false;
+        pendingPath.clear();
         KillTimer(window, slideTimer);
-        prepareNextSlide();
+        prepareNeighbors();
         if (playing && !settingsOpen && (hasImage() || !error.empty()))
             SetTimer(window, slideTimer, seconds * 1000U, nullptr);
     }
@@ -722,22 +787,33 @@ class Viewer {
         InvalidateRect(buttons[2], nullptr, FALSE);
         scheduleSlide();
     }
-    void load(const std::wstring& selected, bool slideTransition = false) {
+    void load(const std::wstring& selected, bool slideTransition = false, bool navigating = false) {
         if (selected.empty()) return;
         std::error_code ec;
         auto absolute = fs::absolute(selected, ec).lexically_normal();
         if (ec) absolute = selected;
         RECT view = viewport();
         DecodeJob target{absolute.wstring(), unsigned(std::max(1L, view.right)), unsigned(view.bottom)};
-        bool inFlight = false;
-        auto warmed = takePrepared(target, inFlight);
-        if (slideTransition && inFlight) {
-            // Keep the current image and its clock alive until the prepared first
-            // frame arrives. A slow read is never restarted just because its timer elapsed.
-            waitingForPrefetch = true;
+        const bool wasWaiting = !pendingPath.empty();
+        pendingPath.clear();
+        if (navigating && wasWaiting && target.path == path && hasImage()) {
+            scheduleSlide(); // A→B→A before B was ready; A is still on screen.
             return;
         }
-        discardPrefetch();
+        bool inFlight = false;
+        auto warmed = takePrepared(target, inFlight);
+        if (navigating && inFlight) {
+            pendingPath = target.path; // Subsequent arrows move from the requested entry.
+            pendingSlide = slideTransition;
+            KillTimer(window, slideTimer);
+            return;
+        }
+        const auto wanted = neighborPaths(target.path);
+        pruneNeighbors(wanted, target.width, target.height);
+        holdSlideSurface = !warmed && canvas.dc && (hasImage() || holdSlideSurface);
+        overviewRaster.reset();
+        if (navigating && !playing) retainShown(path, wanted, target);
+        if (!warmed || !warmed->animated) active->discard();
         request = std::move(target);
         path = request.path;
         auto parent = absolute.parent_path().wstring();
@@ -748,7 +824,6 @@ class Viewer {
             deferredSteps = 0;
             scan.submit(directory);
         }
-        holdSlideSurface = slideTransition && !warmed && hasImage() && canvas.dc;
         if (!holdSlideSurface) SetWindowTextW(window, (absolute.filename().wstring() + L" | IV-Lite").c_str());
         KillTimer(window, frameTimer);
         KillTimer(window, slideTimer);
@@ -757,6 +832,7 @@ class Viewer {
         tileRaster.reset();
         canvas.valid = false;
         shown = {};
+        shownStamp.reset();
         tile.reset();
         tileRequest.reset();
         const std::wstring extension = absolute.extension().wstring();
@@ -782,18 +858,23 @@ class Viewer {
         of.lpstrFilter = filter;
         of.lpstrInitialDir = directory.empty() ? nullptr : directory.c_str();
         of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
-        waitingForPrefetch = false;
+        pendingPath.clear();
         KillTimer(window, slideTimer);
         if (GetOpenFileNameW(&of)) {
             setPlaying(false);
             load(selected.c_str());
         } else scheduleSlide();
     }
-    std::wstring adjacentPath(int steps) const {
-        auto name = fs::path(path).filename().wstring();
-        auto it = std::find(files.begin(), files.end(), name);
-        if (it == files.end())
-            it = std::find_if(files.begin(), files.end(), [&](const auto& f) { return _wcsicmp(f.c_str(), name.c_str()) == 0; });
+    std::wstring adjacentPath(int steps, const std::wstring& from) const {
+        const auto name = fs::path(from).filename().wstring();
+        const auto begin = std::lower_bound(files.begin(), files.end(), name, [](const auto& a, const auto& b) {
+            return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+        });
+        auto it = files.end();
+        for (auto candidate = begin; candidate != files.end() && StrCmpLogicalW(candidate->c_str(), name.c_str()) == 0; ++candidate) {
+            if (*candidate == name) { it = candidate; break; }
+            if (it == files.end() && _wcsicmp(candidate->c_str(), name.c_str()) == 0) it = candidate;
+        }
         auto count = static_cast<std::ptrdiff_t>(files.size());
         auto index = (it == files.end() ? (steps > 0 ? -1 : 0) : (it - files.begin()));
         index = ((index + steps) % count + count) % count;
@@ -808,7 +889,8 @@ class Viewer {
             scheduleSlide();
             return;
         }
-        load(adjacentPath(steps), slideTransition);
+        lastDirection = steps < 0 ? -1 : 1;
+        load(adjacentPath(steps, pendingPath.empty() ? path : pendingPath), slideTransition, true);
     }
     bool requestTile() {
         const RECT view = viewport();
@@ -896,6 +978,7 @@ class Viewer {
         canvas.valid = false;
         shown = std::move(result.image);
         animated = result.animated;
+        shownStamp = animated ? std::nullopt : result.stamp;
         if (first) updateScaleTip();
         clampPan();
         RECT view = viewport();
@@ -1035,6 +1118,8 @@ class Viewer {
     void openSettings() {
         if (settingsOpen) return;
         settingsOpen = true;
+        pendingPath.clear();
+        dropNeighbors();
         KillTimer(window, slideTimer);
         iv::Settings values{static_cast<unsigned>(seconds), static_cast<unsigned>(theme), fullscreenSlideshow};
         if (iv::showSettings(window, values, [this](HWND dialog) { checkManually(dialog); })) {
@@ -1115,13 +1200,9 @@ class Viewer {
             return 0;
         }
         case WM_SIZE:
-            if (playing) {
-                if (waitingForPrefetch && !settingsOpen)
-                    SetTimer(window, slideTimer, wp == SIZE_MINIMIZED ? seconds*1000U : 15U, nullptr);
-                discardPrefetch();
-                KillTimer(window, prefetchTimer);
-                if (wp != SIZE_MINIMIZED) SetTimer(window, prefetchTimer, 120, nullptr);
-            }
+            dropNeighbors();
+            KillTimer(window, prefetchTimer);
+            if (wp != SIZE_MINIMIZED) SetTimer(window, prefetchTimer, 120, nullptr);
             if (wp != SIZE_MINIMIZED) {
                 layout();
                 InvalidateRect(window, nullptr, FALSE);
@@ -1189,6 +1270,16 @@ class Viewer {
             }
             return 0;
         }
+        case WM_APPCOMMAND: {
+            // Windows translates a side-button release into one app command,
+            // including clicks on child controls and mouse-driver Back/Forward commands.
+            const auto cmd = GET_APPCOMMAND_LPARAM(lp);
+            if (cmd == APPCOMMAND_BROWSER_BACKWARD || cmd == APPCOMMAND_BROWSER_FORWARD) {
+                if (IsWindowEnabled(window)) navigate(cmd == APPCOMMAND_BROWSER_BACKWARD ? -1 : 1);
+                return TRUE;
+            }
+            break;
+        }
         case WM_COMMAND:
             if (HIWORD(wp) == BN_CLICKED) command(LOWORD(wp));
             return 0;
@@ -1207,15 +1298,15 @@ class Viewer {
         case updateMessage: updateChanged(); return 0;
         case frameMessage: frameReady(); return 0;
         case prefetchMessage:
-            if (waitingForPrefetch && playing && !settingsOpen && prepared)
-                load(prepared->path, true);
+            if (!pendingPath.empty() && !settingsOpen && !IsIconic(window))
+                load(pendingPath, pendingSlide, true);
             return 0;
         case folderMessage:
             if (auto items = scan.collect()) {
                 files = std::move(*items);
                 scanning = false;
                 if (deferredSteps) navigate(std::exchange(deferredSteps, 0));
-                else prepareNextSlide();
+                else prepareNeighbors();
             }
             return 0;
         case WM_TIMER:
@@ -1237,7 +1328,13 @@ class Viewer {
                 if (playing && !settingsOpen) navigate(1, true);
             } else if (wp == prefetchTimer) {
                 KillTimer(window, prefetchTimer);
-                prepareNextSlide();
+                if (!pendingPath.empty()) load(pendingPath, pendingSlide, true);
+                else prepareNeighbors();
+            } else if (wp == cacheTrimTimer) {
+                if (!neighborBudget.withinBudget(iv::availableCacheMemory())) {
+                    dropNeighbors();
+                    if (!pendingPath.empty()) load(pendingPath, pendingSlide, true);
+                }
             } else if (wp == detailTimer) {
                 KillTimer(window, detailTimer);
                 detail();

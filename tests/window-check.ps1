@@ -165,8 +165,23 @@ public static class IvWindowCheck {
             throw new Win32Exception();
         return result.ToInt32();
     }
-
-
+    public static void SideButton(IntPtr target, int button) {
+        // Real WM_XBUTTONDOWN/UP pair, including the button state and a client point.
+        // Sending both synchronously catches handlers that navigate on both edges.
+        IntPtr result;
+        var point = (IntPtr)0x00040004;
+        int which = button << 16;
+        int pressed = which | (button == 1 ? 0x20 : 0x40);
+        if (SendValue(target, 0x020B, (IntPtr)pressed, point, 2, 3000, out result) == IntPtr.Zero ||
+            SendValue(target, 0x020C, (IntPtr)which, point, 2, 3000, out result) == IntPtr.Zero)
+            throw new Win32Exception();
+    }
+    public static void BrowserCommand(IntPtr target, IntPtr source, int command) {
+        IntPtr result;
+        int data = (0x8000 | command) << 16; // FAPPCOMMAND_MOUSE
+        if (SendValue(target, 0x0319, source, (IntPtr)data, 2, 3000, out result) == IntPtr.Zero ||
+            result == IntPtr.Zero) throw new Exception("Viewer did not consume the mouse application command.");
+    }
 }
 '@
 
@@ -205,6 +220,21 @@ function Open-Exclusive([string] $File) {
         }
     } while ($deadline.ElapsedMilliseconds -lt 2000)
     throw "Could not acquire exclusive read guard for $File."
+}
+function Replace-Fixture([string] $Candidate, [string] $Source) {
+    $before = Get-Item -LiteralPath $Candidate
+    $oldLength = $before.Length
+    $oldTime = $before.LastWriteTimeUtc
+    Wait-For "write access to temporary fixture $($before.Name)" {
+        try { [IO.File]::Copy($Source, $Candidate, $true); return $true }
+        catch {
+            if (($_.Exception.GetBaseException().HResult -band 0xFFFF) -ne 32) { throw }
+            return $false
+        }
+    } 2000
+    [IO.File]::SetLastWriteTimeUtc($Candidate, $oldTime.AddSeconds(30))
+    $changed = Get-Item -LiteralPath $Candidate
+    if ($changed.Length -eq $oldLength -or $changed.LastWriteTimeUtc -eq $oldTime) { throw 'Replacement stamp unchanged.' }
 }
 function Press-Key([int] $Key) {
     [IvWindowCheck]::Post($window, 0x0100, $Key) # WM_KEYDOWN
@@ -260,6 +290,34 @@ try {
         }
         $controls[$id] = $control
     }
+    Press-Key 0x28
+    Wait-For 'JPEG overview after panning' { [IvWindowCheck]::PixelWidth($window, 0x4693FD) -gt 100 }
+    foreach ($case in @(
+        @{ File = '10.avif'; Button = 1; Out = $window; Back = $controls[203] },
+        @{ File = '1.png'; Button = 2; Out = $window; Back = $controls[204] }
+    )) {
+        # Allow the tiny neighbors to warm while no slideshow is active. Keep BOTH files
+        # unavailable for data opens until the round trip finishes, including the return.
+        Start-Sleep -Milliseconds 500
+        $originGuard = Open-Exclusive (Join-Path $album '11.jpg')
+        $neighborGuard = $null
+        try {
+            $neighborGuard = Open-Exclusive (Join-Path $album $case.File)
+            [IvWindowCheck]::SideButton($case.Out, $case.Button)
+            Wait-Title $case.File
+            Wait-RedWidth 32 "manual cache hit for $($case.File)"
+            if ([IvWindowCheck]::Text($window) -cne "$($case.File) | IV-Lite") { throw 'Mouse press skipped a file.' }
+            [IvWindowCheck]::SideButton($case.Back, (3 - $case.Button))
+            Wait-Title '11.jpg'
+            Wait-For 'immediate return from cached JPEG while source remains locked' {
+                [IvWindowCheck]::PixelWidth($window, 0x4693FD) -gt 100
+            }
+            if ([IvWindowCheck]::Text($window) -cne '11.jpg | IV-Lite') { throw 'Return press skipped a file.' }
+        } finally {
+            if ($neighborGuard) { $neighborGuard.Dispose() }
+            $originGuard.Dispose()
+        }
+    }
     Press-Key 0x27 # Wrap from the last natural-sort entry to the first.
     Wait-Title '1.png'
     Wait-RedWidth 32 'small PNG opens at 100 percent'
@@ -295,6 +353,18 @@ try {
     Click-Control 201
     Wait-RedWidth 96 'actual-size button fits animation'
 
+    # Replace a manually prefetched neighbor, then replace it again while displayed.
+    # Navigate away and back to ensure the saved outgoing frame is revalidated too.
+    $candidate = Join-Path $album '4-wide.png'
+    Replace-Fixture $candidate (Join-Path $sourceFixtures 'replacement.png')
+    [IvWindowCheck]::BrowserCommand($window, $controls[204], 2) # APPCOMMAND_BROWSER_FORWARD
+    Wait-Title '4-wide.png'
+    Wait-For 'changed manual neighbor pixels' {
+        [Math]::Abs([IvWindowCheck]::PixelWidth($window, 0xFDC52D) - 39) -le 2
+    }
+    Replace-Fixture $candidate (Join-Path $sourceFixtures 'wide.png')
+    [IvWindowCheck]::BrowserCommand($window, $window, 1) # APPCOMMAND_BROWSER_BACKWARD
+    Wait-Title '2.webp'
     Press-Key 0x27
     Wait-Title '4-wide.png'
     Wait-FittedStrip 0x16B1BF $false # Only the width exceeds the viewport.
@@ -347,14 +417,7 @@ try {
     Wait-RedWidth 32 'cached animation continues looping'
 
     # Change the next already-warmed candidate inside the disposable album.
-    $candidate = Join-Path $album '4-wide.png'
-    $before = Get-Item -LiteralPath $candidate
-    $oldLength = $before.Length
-    $oldTime = $before.LastWriteTimeUtc
-    [IO.File]::Copy((Join-Path $sourceFixtures 'replacement.png'), $candidate, $true)
-    [IO.File]::SetLastWriteTimeUtc($candidate, $oldTime.AddSeconds(30))
-    $changed = Get-Item -LiteralPath $candidate
-    if ($changed.Length -eq $oldLength -or $changed.LastWriteTimeUtc -eq $oldTime) { throw 'Replacement stamp unchanged.' }
+    Replace-Fixture $candidate (Join-Path $sourceFixtures 'replacement.png')
     if ([IvWindowCheck]::Text($window) -cne '2.webp | IV-Lite') { throw 'File was replaced after transition.' }
     Wait-Title '4-wide.png' 35000
     Wait-For 'updated pixels after replacing prefetched file' {
@@ -362,13 +425,18 @@ try {
     }
     Click-Control 203
     Wait-For 'slideshow play control' { [IvWindowCheck]::Text($controls[203]) -ceq $playLabel }
-    Press-Key 0x27
-    Wait-Title '6-tall.gif'
-    Press-Key 0x27
-    Wait-Title '10.avif'
-
+    # Start on item 3 of 6. Fourteen right/right/left groups advance by two
+    # after wrapping. Post the whole burst without waiting for individual decodes.
+    foreach ($i in 1..14) {
+        Press-Key 0x27
+        Press-Key 0x27
+        Press-Key 0x25
+    }
+    # The click is queued on the same UI thread after all 84 key messages.
     Click-Control 205
     Wait-For 'settings window' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -ne [IntPtr]::Zero }
+    Wait-Title '10.avif'
+    Wait-RedWidth 32 'final frame after 42 queued navigation keys'
     $settings = [IvWindowCheck]::Find($process.Id, 'IVLiteSettings')
     if ([IvWindowCheck]::Text($settings) -ne '设置 | IV-Lite') { throw 'Unexpected settings title' }
     foreach ($id in @(401,402,403,404,405,455) + (420..434)) {
@@ -436,7 +504,7 @@ try {
     }
     [IvWindowCheck]::Post($window, 0x0010, 0)
     if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Viewer did not exit normally.' }
-    Write-Host 'Initial scale, wheel steps, decoded slideshow cache, animation continuity, replaced file, updates and window-state checks passed.'
+    Write-Host 'Manual two-way cache and immediate return under file locks, mouse navigation, zoom, slideshow cache, animation, updates and window-state checks passed.'
 } finally {
     if ($null -ne $process) {
         if (-not $process.HasExited) {
