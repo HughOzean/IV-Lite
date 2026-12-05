@@ -141,12 +141,13 @@ std::optional<FileStamp> fileStamp(const std::wstring& path) {
         as64(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime)};
 }
 struct Decoded {
+    // Destroy the raster before releasing its charge, including when a queued result is revoked.
+    std::shared_ptr<iv::PrefetchReservation> reservation;
     iv::Frame image;
     bool animated{};
     std::wstring error;
     std::optional<iv::Region> area;
     std::optional<FileStamp> stamp;
-    std::shared_ptr<iv::PrefetchReservation> reservation;
 };
 struct DecodeLane {
     Mailbox<DecodeJob, Decoded> queue;
@@ -229,7 +230,7 @@ class Viewer {
     Theme theme{Theme::system};
     int seconds{3};
     bool dark{}, playing{}, animated{}, dragging{};
-    bool fullscreenSlideshow{}, fullscreen{}, settingsOpen{};
+    bool fullscreenSlideshow{}, fullscreen{}, settingsOpen{}, choosingFile{};
     bool trackWindowState{}, windowedMaximized{}, buttonSelectsFit{};
     WINDOWPLACEMENT beforeFullscreen{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowedStyle{};
@@ -348,18 +349,22 @@ class Viewer {
                         if (!reader->next(result.image)) throw std::runtime_error("Empty animation.");
                     }
                     result.animated = reader->animated();
-                    if (!job.advance && (job.prefetchSlots || !result.animated) && result.stamp != std::nullopt
+                    if (!result.animated) reader.reset();
+                    if (!job.advance && (job.prefetchSlots || !result.animated) && result.stamp
                         && !(result.stamp == fileStamp(job.path))) result.stamp.reset();
                     if (job.prefetchSlots && (!result.stamp || !result.reservation->retain(result.image.pixels.capacity(),
                         result.animated ? result.stamp->bytes : 0, iv::availableCacheMemory())))
                         throw std::runtime_error("Neighbor changed or exceeded cache budget.");
-                    if (!result.animated || !decode.current(ticket)) reader.reset();
-                    else if (job.prefetchSlots) readerReservation = result.reservation;
+                    if (!decode.current(ticket)) reader.reset();
+                    else if (job.prefetchSlots && result.animated) readerReservation = result.reservation;
                 } catch (const std::exception& ex) {
                     reader.reset();
                     readerReservation.reset();
                     if (!job.prefetchSlots) result.error = errorText(ex.what());
-                    else result = {};
+                    else {
+                        result.image = {};
+                        result = {};
+                    }
                 }
                 if (background) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
                 // A warmed animation keeps its first frame and decoder on the same lane.
@@ -676,7 +681,8 @@ class Viewer {
         }
     }
     void prepareNeighbors() {
-        if (settingsOpen || scanning || files.size() < 2 || IsIconic(window) ||
+        if (!pendingPath.empty()) return; // Preserve a requested handoff ahead of speculation.
+        if (settingsOpen || choosingFile || scanning || files.size() < 2 || IsIconic(window) ||
             (!hasImage() && error.empty())) {
             dropNeighbors();
             return;
@@ -745,10 +751,10 @@ class Viewer {
         return frame;
     }
     void scheduleSlide() {
-        pendingPath.clear();
         KillTimer(window, slideTimer);
+        if (!pendingPath.empty()) return;
         prepareNeighbors();
-        if (playing && !settingsOpen && (hasImage() || !error.empty()))
+        if (playing && !settingsOpen && !choosingFile && (hasImage() || !error.empty()))
             SetTimer(window, slideTimer, seconds * 1000U, nullptr);
     }
     void updateFullscreen() {
@@ -780,6 +786,7 @@ class Viewer {
         InvalidateRect(window, nullptr, FALSE);
     }
     void setPlaying(bool play) {
+        if (!play && pendingSlide) pendingPath.clear();
         playing = play;
         if (!play && pendingUpdatePrompt) PostMessageW(window, updateMessage, 0, 0);
         updateFullscreen();
@@ -828,7 +835,6 @@ class Viewer {
         KillTimer(window, frameTimer);
         KillTimer(window, slideTimer);
         KillTimer(window, detailTimer);
-        overviewRaster.reset();
         tileRaster.reset();
         canvas.valid = false;
         shown = {};
@@ -858,9 +864,12 @@ class Viewer {
         of.lpstrFilter = filter;
         of.lpstrInitialDir = directory.empty() ? nullptr : directory.c_str();
         of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
-        pendingPath.clear();
+        if (pendingSlide) pendingPath.clear();
         KillTimer(window, slideTimer);
-        if (GetOpenFileNameW(&of)) {
+        choosingFile = true;
+        const bool chosen = GetOpenFileNameW(&of) != FALSE;
+        choosingFile = false;
+        if (chosen) {
             setPlaying(false);
             load(selected.c_str());
         } else scheduleSlide();
@@ -1118,8 +1127,8 @@ class Viewer {
     void openSettings() {
         if (settingsOpen) return;
         settingsOpen = true;
-        pendingPath.clear();
-        dropNeighbors();
+        if (pendingSlide) pendingPath.clear();
+        if (pendingPath.empty()) dropNeighbors();
         KillTimer(window, slideTimer);
         iv::Settings values{static_cast<unsigned>(seconds), static_cast<unsigned>(theme), fullscreenSlideshow};
         if (iv::showSettings(window, values, [this](HWND dialog) { checkManually(dialog); })) {
@@ -1298,7 +1307,7 @@ class Viewer {
         case updateMessage: updateChanged(); return 0;
         case frameMessage: frameReady(); return 0;
         case prefetchMessage:
-            if (!pendingPath.empty() && !settingsOpen && !IsIconic(window))
+            if (!pendingPath.empty() && (!pendingSlide || (!settingsOpen && !choosingFile)) && !IsIconic(window))
                 load(pendingPath, pendingSlide, true);
             return 0;
         case folderMessage:
@@ -1325,7 +1334,7 @@ class Viewer {
                 } else deadline = 0;
             } else if (wp == slideTimer) {
                 KillTimer(window, slideTimer);
-                if (playing && !settingsOpen) navigate(1, true);
+                if (playing && !settingsOpen && !choosingFile && pendingPath.empty()) navigate(1, true);
             } else if (wp == prefetchTimer) {
                 KillTimer(window, prefetchTimer);
                 if (!pendingPath.empty()) load(pendingPath, pendingSlide, true);
