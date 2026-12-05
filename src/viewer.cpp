@@ -819,7 +819,7 @@ class Viewer {
         pruneNeighbors(wanted, target.width, target.height);
         holdSlideSurface = !warmed && canvas.dc && (hasImage() || holdSlideSurface);
         overviewRaster.reset();
-        if (navigating && !playing) retainShown(path, wanted, target);
+        if (navigating) retainShown(path, wanted, target);
         if (!warmed || !warmed->animated) active->discard();
         request = std::move(target);
         path = request.path;
