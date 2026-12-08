@@ -1418,7 +1418,12 @@ class Viewer {
                 return 0;
             }
             if (wp == frameTimer) {
-                if (minimized || (deadline && GetTickCount64() < deadline)) return 0;
+                if (minimized) return 0;
+                const auto now = GetTickCount64();
+                if (deadline > now) {
+                    SetTimer(window, frameTimer, UINT(deadline - now), nullptr);
+                    return 0;
+                }
                 KillTimer(window, frameTimer);
                 if (upcoming) {
                     auto next = std::move(*upcoming);
