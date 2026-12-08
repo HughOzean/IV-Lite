@@ -18,8 +18,7 @@ struct Frame {
   std::vector<unsigned char> pixels;
 };
 
-// A decoder belongs to one COM-initialized thread. Streams one pass through the
-// file.
+// A decoder belongs to one COM-initialized thread.
 class Decoder {
 public:
   virtual ~Decoder() = default;
@@ -32,6 +31,8 @@ public:
   static bool region(const std::wstring &path, Region area, unsigned targetWidth,
                      unsigned targetHeight, Frame &result);
   virtual bool next(Frame &frame) = 0;
+  // Reset composition and read the first frame again on the next call to next().
+  virtual void rewind() = 0;
   virtual bool animated() const noexcept = 0;
 };
 } // namespace iv

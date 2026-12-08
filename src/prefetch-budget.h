@@ -89,6 +89,13 @@ private:
 
 class PrefetchBudget {
 public:
+    // Capacity left for the other direction if the preferred image fills the viewport.
+    static uint64_t spareAfterViewport(unsigned width, unsigned height, uint64_t availableBytes) {
+        const auto total = prefetch_detail::Accounting::rasterLimit(availableBytes, 0, 0);
+        const auto pixels = uint64_t(width) * height;
+        return pixels > total / 4 ? 0 : total - pixels * 4;
+    }
+
     PrefetchBudget() noexcept {
         try { accounting_ = std::make_shared<prefetch_detail::Accounting>(); }
         catch (const std::bad_alloc&) {} // The foreground can operate without a cache.

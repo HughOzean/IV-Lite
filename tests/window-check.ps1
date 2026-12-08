@@ -68,6 +68,8 @@ public static class IvWindowCheck {
     [DllImport("user32.dll")]
     static extern bool GetClientRect(IntPtr h, out Rect rect);
     [DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")]
     static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")]
     static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
@@ -92,7 +94,7 @@ public static class IvWindowCheck {
         return true;
     }
 
-    static int[] RenderedSize(IntPtr h, int rgb) {
+    static int[] Capture(IntPtr h, Func<Rect, IntPtr, int[]> measure) {
         // Match the viewer's physical pixels even when the runner uses display scaling.
         var previousDpi = SetThreadDpiAwarenessContext((IntPtr)(-4));
         IntPtr dc = IntPtr.Zero, bitmap = IntPtr.Zero, old = IntPtr.Zero;
@@ -110,9 +112,25 @@ public static class IvWindowCheck {
             old = SelectObject(dc, bitmap);
             if (!PrintWindow(h, dc, 1 /* PW_CLIENTONLY */)) throw new Exception("PrintWindow failed.");
             GdiFlush();
+            return measure(r, pixels);
+        } finally {
+            if (old != IntPtr.Zero) SelectObject(dc, old);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (dc != IntPtr.Zero) DeleteDC(dc);
+            if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi);
+        }
+    }
 
-            // Find the fixture's longest run at the horizontal center, then measure its
-            // width halfway down that run. This is independent of toolbar size and DPI.
+    static int[] Sample(IntPtr h, Func<Rect, IntPtr, int[]> measure) {
+        // PrintWindow is synchronous. Bound the probe so an unresponsive viewer fails CI.
+        var capture = Task.Run(() => Capture(h, measure));
+        if (!capture.Wait(5000)) throw new TimeoutException("Viewer timed out rendering its client area.");
+        return capture.Result;
+    }
+
+    public static int[] PixelSize(IntPtr h, int rgb) {
+        return Sample(h, (r, pixels) => {
+            // Find the longest vertical color run at the center, then measure its width.
             int longest = 0, midY = 0, run = 0;
             for (int y = 0; y < r.bottom; y++) {
                 int pixel = Marshal.ReadInt32(pixels, checked((y * r.right + r.right / 2) * 4));
@@ -125,19 +143,16 @@ public static class IvWindowCheck {
             int width = 0;
             for (int x = 0; x < row.Length; x++) if (IsFixtureColor(row[x], rgb)) width++;
             return new int[] { width, longest };
-        } finally {
-            if (old != IntPtr.Zero) SelectObject(dc, old);
-            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
-            if (dc != IntPtr.Zero) DeleteDC(dc);
-            if (previousDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(previousDpi);
-        }
+        });
     }
-
-    public static int[] PixelSize(IntPtr h, int rgb) {
-        // PrintWindow is synchronous. Bound the probe so an unresponsive viewer fails CI.
-        var capture = Task.Run(() => RenderedSize(h, rgb));
-        if (!capture.Wait(5000)) throw new TimeoutException("Viewer timed out rendering its client area.");
-        return capture.Result;
+    public static int[] DisposalCorner(IntPtr h) {
+        // The 8x6 test GIF at 3x has a green bottom-right pixel only on frame 4.
+        return Sample(h, (r, pixels) => {
+            int bar = ((int)GetDpiForWindow(h) * 58 + 48) / 96;
+            int x = r.right / 2 + 10, y = (r.bottom - bar) / 2 + 7;
+            int corner = Marshal.ReadInt32(pixels, checked((y * r.right + x) * 4));
+            return new int[] { corner & 0xffffff, Marshal.ReadInt32(pixels) & 0xffffff };
+        });
     }
 
     [DllImport("user32.dll")]
@@ -318,7 +333,11 @@ try {
             $originGuard.Dispose()
         }
     }
-    Press-Key 0x27 # Wrap from the last natural-sort entry to the first.
+    # Reverse and re-request a cached neighbor without waiting for its metadata handoff.
+    # This also wraps from the last natural-sort entry to the first.
+    Press-Key 0x27
+    Press-Key 0x25
+    Press-Key 0x27
     Wait-Title '1.png'
     Wait-RedWidth 32 'small PNG opens at 100 percent'
     [IvWindowCheck]::Post($window, 0x020A, (120 -shl 16))
@@ -352,6 +371,25 @@ try {
     Wait-RedWidth 32 'small animation shrinks back to 100 percent'
     Click-Control 201
     Wait-RedWidth 96 'actual-size button fits animation'
+
+    # Deliver WM_SIZE synchronously while retaining a drawable client area, so each
+    # sample can verify the same displayed frame throughout an entire 660ms loop.
+    [IvWindowCheck]::ControlMessage($window, 0x0005, 1) | Out-Null
+    $pausedColor = @(0xEC2143, 0x19C553, 0x1971EF) | Where-Object {
+        [IvWindowCheck]::PixelWidth($window, $_) -gt 90
+    } | Select-Object -First 1
+    if ($null -eq $pausedColor) { throw 'No animation frame to sample while paused.' }
+    $pause = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ([IvWindowCheck]::PixelWidth($window, $pausedColor) -lt 90) { throw 'Animation advanced while minimized.' }
+        Start-Sleep -Milliseconds 30
+    } while ($pause.ElapsedMilliseconds -lt 850)
+    [IvWindowCheck]::Post($window, 0x0112, 0xF020) # SC_MINIMIZE
+    Wait-For 'minimized animation window' { [IvWindowCheck]::IsIconic($window) }
+    [IvWindowCheck]::Post($window, 0x0112, 0xF120) # SC_RESTORE
+    Wait-For 'animation window restored' { -not [IvWindowCheck]::IsIconic($window) }
+    Wait-For 'animation advances after restore' { [IvWindowCheck]::PixelWidth($window, $pausedColor) -eq 0 }
+    Wait-RedWidth 96 'restored animation retains zoom and loops'
 
     # Replace a manually prefetched neighbor, then replace it again while displayed.
     # Navigate away and back to ensure the saved outgoing frame is revalidated too.
@@ -501,6 +539,26 @@ try {
         Wait-For 'saved maximize/restore state' { [IvWindowCheck]::IsZoomed($window) -eq $expectedMax }
         [IvWindowCheck]::Post($window, 0x0112, 0xF120) # SC_RESTORE
         Wait-For 'ordinary window before closing' { ![IvWindowCheck]::IsZoomed($window) }
+    }
+    [IvWindowCheck]::Post($window, 0x0010, 0)
+    if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Viewer did not exit normally.' }
+    $process.Dispose()
+    $start.ArgumentList[0] = Join-Path $sourceFixtures 'disposal-previous.gif'
+    $process = [Diagnostics.Process]::Start($start)
+    Wait-For 'transparent animation window' { [IvWindowCheck]::Find($process.Id) -ne [IntPtr]::Zero }
+    $window = [IvWindowCheck]::Find($process.Id)
+    Wait-Title 'disposal-previous.gif'
+    Wait-For 'transparent animation displayed at 3x' {
+        Press-Key 0x28 # May be delivered before the first frame on slow machines.
+        [IvWindowCheck]::PixelWidth($window, 0xFF0000) -gt 4
+    }
+    Wait-For 'opaque corner appears' {
+        $colors = [IvWindowCheck]::DisposalCorner($window)
+        (($colors[0] -shr 8) -band 255) -gt 176 -and ($colors[0] -shr 16) -lt 80 -and ($colors[0] -band 255) -lt 80
+    }
+    Wait-For 'transparent corner restores canvas background' {
+        $colors = [IvWindowCheck]::DisposalCorner($window)
+        $colors[0] -eq $colors[1]
     }
     [IvWindowCheck]::Post($window, 0x0010, 0)
     if (!$process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw 'Viewer did not exit normally.' }

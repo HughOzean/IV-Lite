@@ -64,6 +64,24 @@ void testMemoryPressure() {
     expect(restored && restored->limit() == 32 * mib, "releasing the last cached frame did not restore the budget");
 }
 
+void testLargeViewport() {
+    constexpr unsigned w = 3840, h = 2160;
+    constexpr uint64_t pixels = uint64_t(w) * h, bytes = pixels * 4;
+    const auto spare = iv::PrefetchBudget::spareAfterViewport(w, h, ample);
+    expect(pixels > spare / 4 && spare == 32 * mib - bytes, "4K should warm the preferred direction first");
+    expect(iv::PrefetchBudget::spareAfterViewport(1920, 1080, ample) >= 1920 * 1080 * 4,
+           "1080p should still warm both directions concurrently");
+    expect(iv::PrefetchBudget::spareAfterViewport(UINT32_MAX, UINT32_MAX, ample) == 0,
+           "viewport byte calculation overflowed");
+    expect(iv::PrefetchBudget::spareAfterViewport(1920, 1080, 128 * mib) == 0,
+           "viewport planning ignored memory pressure");
+    iv::PrefetchBudget budget;
+    auto preferred = budget.acquire(2 * mib, ample);
+    expect(preferred && preferred->retain(bytes, 0, ample), "4K preferred frame could not be retained");
+    auto opposite = budget.acquire(mib, ample);
+    expect(opposite && opposite->limit() == spare, "opposite direction exceeded remaining capacity");
+}
+
 void testConcurrentAdmission() {
     iv::PrefetchBudget budget;
     std::array<std::shared_ptr<iv::PrefetchReservation>, 8> results;
@@ -84,6 +102,7 @@ int main() {
     try {
         testSharedReservations();
         testMemoryPressure();
+        testLargeViewport();
         testConcurrentAdmission();
         std::cout << "Shared frame limits, promotion, cancellation, memory pressure and concurrent admission passed.\n";
         return 0;

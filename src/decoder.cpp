@@ -124,24 +124,44 @@ void orient(Frame &frame, unsigned orientation) {
   if (orientation <= 1 || orientation > 8)
     return;
   const unsigned w = frame.width, h = frame.height;
-  const auto out = swapped({w, h}, orientation >= 5);
+  const bool mirrorX = flipX(orientation), mirrorY = flipY(orientation);
+  if (orientation < 5) {
+    const size_t stride = size_t(w) * 4;
+    if (mirrorY) {
+      for (unsigned y = 0; y < h / 2; ++y) {
+        auto top = frame.pixels.data() + size_t(y) * stride;
+        auto bottom = frame.pixels.data() + size_t(h - 1 - y) * stride;
+        std::swap_ranges(top, top + stride, bottom);
+      }
+    }
+    if (mirrorX) {
+      for (unsigned y = 0; y < h; ++y) {
+        auto row = frame.pixels.data() + size_t(y) * stride;
+        for (unsigned x = 0; x < w / 2; ++x)
+          std::swap_ranges(row + size_t(x) * 4, row + size_t(x + 1) * 4,
+                           row + size_t(w - 1 - x) * 4);
+      }
+    }
+    return;
+  }
+  // Visit a bounded set of destination rows at a time on transposed writes.
+  constexpr unsigned block = 32;
   Bytes result(frame.pixels.size());
-  for (unsigned y = 0; y < h; ++y) {
-    for (unsigned x = 0; x < w; ++x) {
-      unsigned dx = orientation >= 5 ? y : x, dy = orientation >= 5 ? x : y;
-      if (flipX(orientation))
-        dx = out.w - 1 - dx;
-      if (flipY(orientation))
-        dy = out.h - 1 - dy;
-      std::memcpy(result.data() + (size_t(dy) * out.w + dx) * 4,
-                  frame.pixels.data() + (size_t(y) * w + x) * 4, 4);
+  for (unsigned top = 0; top < h; top += block) {
+    for (unsigned left = 0; left < w; left += block) {
+      for (unsigned y = top; y < std::min(top + block, h); ++y) {
+        const unsigned dx = mirrorX ? h - 1 - y : y;
+        for (unsigned x = left; x < std::min(left + block, w); ++x) {
+          const unsigned dy = mirrorY ? w - 1 - x : x;
+          std::memcpy(result.data() + (size_t(dy) * h + dx) * 4,
+                      frame.pixels.data() + (size_t(y) * w + x) * 4, 4);
+        }
+      }
     }
   }
   frame.pixels.swap(result);
-  frame.width = out.w;
-  frame.height = out.h;
-  if (orientation >= 5)
-    std::swap(frame.sourceWidth, frame.sourceHeight);
+  std::swap(frame.width, frame.height);
+  std::swap(frame.sourceWidth, frame.sourceHeight);
 }
 
 // Compose GIF/WebP subframes in display coordinates, so even an animation only
@@ -194,6 +214,13 @@ public:
         }
       }
     }
+  }
+  void save(Rect r, Bytes &patch) const {
+    const size_t rowBytes = size_t(r.w) * 4;
+    patch.resize(rowBytes * r.h);
+    for (unsigned y = 0; y < r.h; ++y)
+      std::memcpy(patch.data() + size_t(y) * rowBytes,
+                  pixels.data() + (size_t(y + r.y) * output.w + r.x) * 4, rowBytes);
   }
   void present(Frame &f, unsigned delay) const {
     f.width = output.w;
@@ -352,6 +379,12 @@ public:
     }
   }
   bool animated() const noexcept override { return gif && count > 1; }
+  void rewind() override {
+    index = 0;
+    disposal = 0;
+    saved.clear();
+    // next() initializes the GIF canvas from the first frame's transparency.
+  }
   bool next(Frame &f) override {
     if (index >= count)
       return false;
@@ -372,7 +405,7 @@ public:
           h = ch;
         }
       }
-      count = 1;
+      index = count - 1; // Emit only the chosen resolution, also after rewind().
     }
     ComPtr<IWICMetadataQueryReader> meta;
     frame->GetMetadataQueryReader(&meta);
@@ -409,15 +442,15 @@ public:
       if (disposal == 2)
         canvas.fill(previous, previousBackground);
       else if (disposal == 3 && !saved.empty())
-        canvas.pixels.swap(saved);
+        canvas.draw(previous, saved, false);
       saved.clear();
       disposal = number(meta.Get(), L"/grctlext/Disposal");
-      if (disposal == 3)
-        saved = canvas.pixels;
       previous = canvas.rect(number(meta.Get(), L"/imgdesc/Left"),
                              number(meta.Get(), L"/imgdesc/Top"), w, h);
       previousBackground = fill;
       if (previous.w && previous.h) {
+        if (disposal == 3)
+          canvas.save(previous, saved);
         Bytes patch;
         require(canReadWicSource(frame.Get(), {w, h}), "GIF frame exceeds its decode budget.");
         wicPixels(factory.Get(), frame.Get(), {previous.w, previous.h}, patch);
@@ -524,6 +557,11 @@ public:
       out = fit(source, target, maxFrameBytes);
   }
   bool animated() const noexcept override { return count > 1; }
+  void rewind() override {
+    index = 0;
+    clearPrevious = false;
+    std::fill(canvas.pixels.begin(), canvas.pixels.end(), 0);
+  }
   bool next(Frame &f) override {
     if (index >= count)
       return false;
@@ -600,6 +638,7 @@ public:
     if (nativeAnimation && decoder->imageCount > 1) target = nativeTarget;
   }
   bool animated() const noexcept override { return decoder->imageCount > 1; }
+  void rewind() override { checkAvif(avifDecoderReset(decoder.get())); }
   bool next(Frame &f) override {
     auto result = avifDecoderNextImage(decoder.get());
     if (result == AVIF_RESULT_NO_IMAGES_REMAINING)

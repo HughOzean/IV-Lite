@@ -97,6 +97,10 @@ public:
         return true;
     }
     bool current(uint64_t ticket) const { return revision.load() == ticket; }
+    bool hasResult() {
+        std::lock_guard lock(mutex);
+        return ready.has_value();
+    }
     void deliver(uint64_t ticket, Result result, HWND window, UINT message) {
         std::lock_guard lock(mutex);
         if (!stopping && current(ticket)) {
@@ -124,6 +128,7 @@ struct DecodeJob {
     bool advance{};
     std::optional<iv::Region> area;
     unsigned prefetchSlots{};
+    bool checkStamp{};
 };
 struct FileStamp {
     uint64_t bytes{}, written{}, created{};
@@ -155,9 +160,11 @@ struct DecodeLane {
     // Only the window thread owns these keys and moved, previously displayed stills.
     std::optional<DecodeJob> target;
     std::optional<Decoded> retained;
+    bool checkingStamp{};
     void discard() {
         target.reset();
         retained.reset();
+        checkingStamp = false;
         queue.submit({});
         if (thread.joinable()) CancelSynchronousIo(thread.native_handle());
     }
@@ -182,6 +189,7 @@ struct CanvasSurface {
     HGDIOBJ original{};
     SIZE size{};
     bool valid{};
+    RECT frameDamage{};
     COLORREF background{};
     double zoom{}, panX{}, panY{};
 
@@ -247,6 +255,8 @@ class Viewer {
     unsigned tileTargetWidth{}, tileTargetHeight{};
     bool regionSupported{};
     ULONGLONG deadline{};
+    UINT pausedFrameDelay{};
+    bool minimized{}, advancePending{};
     std::wstring path, directory, error;
     std::vector<std::wstring> files;
     bool scanning{};
@@ -257,7 +267,7 @@ class Viewer {
     DecodeLane* active = &lanes[0];
     std::optional<FileStamp> shownStamp;
     std::wstring pendingPath;
-    bool pendingSlide{}, holdSlideSurface{}, trimTimerArmed{};
+    bool pendingSlide{}, pendingNavigation{}, holdSlideSurface{}, trimTimerArmed{};
     int lastDirection{1};
     Mailbox<std::wstring, std::vector<std::wstring>> scan;
     std::thread scannerThread;
@@ -309,6 +319,17 @@ class Viewer {
             DecodeJob job;
             uint64_t ticket{};
             while (decode.take(job, ticket)) {
+                if (job.checkStamp) {
+                    if (!decode.current(ticket)) continue;
+                    if (!job.advance) {
+                        reader.reset();
+                        readerReservation.reset();
+                    }
+                    Decoded validation;
+                    validation.stamp = fileStamp(job.path);
+                    decode.deliver(ticket, std::move(validation), window, prefetchMessage);
+                    continue;
+                }
                 if (!job.advance || !decode.current(ticket)) {
                     reader.reset();
                     readerReservation.reset();
@@ -344,8 +365,7 @@ class Viewer {
                         throw std::runtime_error("Prefetch superseded.");
                     if (!reader->next(result.image)) {
                         if (!job.advance) throw std::runtime_error("The image has no readable frames.");
-                        reader.reset();
-                        reader = iv::Decoder::open(job.path, job.width, job.height, true);
+                        reader->rewind();
                         if (!reader->next(result.image)) throw std::runtime_error("Empty animation.");
                     }
                     result.animated = reader->animated();
@@ -578,7 +598,8 @@ class Viewer {
         const double z = zoom();
         const double dx = offsetX-canvas.panX, dy = offsetY-canvas.panY;
         const bool sameImage = canvas.valid && canvas.background == canvasColor() && canvas.zoom == z;
-        const bool canScroll = sameImage && dx == std::trunc(dx) && dy == std::trunc(dy)
+        const bool canScroll = sameImage && IsRectEmpty(&canvas.frameDamage)
+            && dx == std::trunc(dx) && dy == std::trunc(dy)
             && std::abs(dx) < view.right && std::abs(dy) < view.bottom;
         if (!sameImage || dx || dy) {
             if (canScroll && ScrollDC(canvas.dc, int(dx), int(dy), &view, &view, nullptr, nullptr)) {
@@ -600,7 +621,11 @@ class Viewer {
             canvas.panX = offsetX;
             canvas.panY = offsetY;
             canvas.background = canvasColor();
+        } else if (!IsRectEmpty(&canvas.frameDamage)) {
+            // Refresh the backing surface even when the target's paint clip is smaller.
+            paintImagePart(canvas.dc, view, canvas.frameDamage);
         }
+        SetRectEmpty(&canvas.frameDamage);
         BitBlt(target, dirty.left, dirty.top, dirty.right-dirty.left, dirty.bottom-dirty.top,
             canvas.dc, dirty.left, dirty.top, SRCCOPY);
     }
@@ -692,14 +717,20 @@ class Viewer {
             const RECT view = viewport();
             const unsigned w = unsigned(std::max(1L, view.right)), h = unsigned(view.bottom);
             pruneNeighbors(wanted, w, h);
+            const auto spare = iv::PrefetchBudget::spareAfterViewport(w, h, iv::availableCacheMemory());
+            const bool sequential = uint64_t(w) * h > spare / 4;
             for (const auto& neighbor : wanted) {
                 if (neighbor.empty()) continue;
                 DecodeJob target{neighbor, w, h};
                 if (matchingLane(target)) continue;
+                if (sequential && neighbor == wanted[1]) {
+                    auto* preferred = matchingLane({wanted[0], w, h});
+                    if (preferred && !preferred->retained && !preferred->queue.hasResult()) break;
+                }
                 auto* lane = freeLane();
                 if (!lane) continue;
                 if (!lane->thread.joinable()) lane->thread = std::thread(&Viewer::decodeLoop, this, lane);
-                target.prefetchSlots = wanted[1].empty() ? 1 : 2;
+                target.prefetchSlots = sequential || wanted[1].empty() ? 1 : 2;
                 lane->target = target;
                 lane->queue.submit(std::move(target));
             }
@@ -718,7 +749,10 @@ class Viewer {
         if (matchingLane(key)) return;
         auto* lane = freeLane();
         if (!lane) return;
-        auto ticket = neighborBudget.acquireExact(shown.pixels.capacity(), 0, iv::availableCacheMemory());
+        const auto available = iv::availableCacheMemory();
+        if (previous == wanted[1] && shown.pixels.capacity() >
+                iv::PrefetchBudget::spareAfterViewport(target.width, target.height, available)) return;
+        auto ticket = neighborBudget.acquireExact(shown.pixels.capacity(), 0, available);
         if (!ticket) return;
         lane->target = std::move(key);
         lane->retained.emplace();
@@ -726,29 +760,53 @@ class Viewer {
         lane->retained->stamp = shownStamp;
         lane->retained->image = std::move(shown);
     }
-    std::optional<Decoded> takePrepared(const DecodeJob& target, bool& inFlight) {
+    std::optional<Decoded> takePrepared(const DecodeJob& target, bool continuing, bool& inFlight) {
         auto* lane = matchingLane(target);
         if (!lane) return std::nullopt;
-        const bool wasRetained = lane->retained.has_value();
-        auto frame = wasRetained ? std::exchange(lane->retained, std::nullopt) : lane->queue.collect();
-        if (!frame) {
+        if (!lane->retained) lane->retained = lane->queue.collect();
+        if (!lane->retained) {
             inFlight = true;
             return std::nullopt;
         }
-        if (!frame->reservation || !frame->stamp || frame->image.pixels.empty() ||
-            !(frame->stamp == fileStamp(target.path)) || !neighborBudget.withinBudget(iv::availableCacheMemory())) {
+        auto& frame = *lane->retained;
+        if (!frame.reservation || !frame.stamp || frame.image.pixels.empty()) {
             lane->discard();
             return std::nullopt;
         }
-        frame->reservation->promote();
-        frame->reservation.reset();
+        if (!lane->checkingStamp || !continuing) {
+            DecodeJob check = target;
+            check.checkStamp = true;
+            check.advance = frame.animated; // Keep its reader positioned after the prefetched first frame.
+            try {
+                if (!lane->thread.joinable()) lane->thread = std::thread(&Viewer::decodeLoop, this, lane);
+            } catch (const std::system_error&) {
+                lane->discard();
+                return std::nullopt;
+            }
+            lane->queue.submit(std::move(check));
+            lane->checkingStamp = true;
+            inFlight = true;
+            return std::nullopt;
+        }
+        auto validation = lane->queue.collect();
+        if (!validation) {
+            inFlight = true;
+            return std::nullopt;
+        }
+        if (!(validation->stamp == frame.stamp) || !neighborBudget.withinBudget(iv::availableCacheMemory())) {
+            lane->discard();
+            return std::nullopt;
+        }
+        lane->checkingStamp = false;
+        frame.reservation->promote();
+        frame.reservation.reset();
         lane->target.reset();
-        if (!wasRetained) {
+        if (frame.animated) {
             // Animated readers remain on their owning COM thread, already positioned at frame 2.
             active->discard();
             active = lane;
         }
-        return frame;
+        return std::exchange(lane->retained, std::nullopt);
     }
     void scheduleSlide() {
         KillTimer(window, slideTimer);
@@ -794,7 +852,8 @@ class Viewer {
         InvalidateRect(buttons[2], nullptr, FALSE);
         scheduleSlide();
     }
-    void load(const std::wstring& selected, bool slideTransition = false, bool navigating = false) {
+    void load(const std::wstring& selected, bool slideTransition = false, bool navigating = false,
+              bool continuing = false) {
         if (selected.empty()) return;
         std::error_code ec;
         auto absolute = fs::absolute(selected, ec).lexically_normal();
@@ -808,10 +867,11 @@ class Viewer {
             return;
         }
         bool inFlight = false;
-        auto warmed = takePrepared(target, inFlight);
-        if (navigating && inFlight) {
+        auto warmed = takePrepared(target, continuing, inFlight);
+        if (inFlight) {
             pendingPath = target.path; // Subsequent arrows move from the requested entry.
             pendingSlide = slideTransition;
+            pendingNavigation = navigating;
             KillTimer(window, slideTimer);
             return;
         }
@@ -981,33 +1041,56 @@ class Viewer {
         updateScaleTip();
         if (!animated) SetTimer(window, detailTimer, 120, nullptr);
     }
+    void scheduleAnimation(UINT delay) {
+        deadline = GetTickCount64() + delay;
+        SetTimer(window, frameTimer, delay, nullptr);
+        if (!upcoming && !advancePending) {
+            auto next = request;
+            next.advance = true;
+            active->queue.submit(std::move(next));
+            advancePending = true;
+        }
+    }
     void present(Decoded result) {
         const bool first = !hasImage();
+        const bool sameAnimation = animated && result.animated &&
+            shown.sourceWidth == result.image.sourceWidth && shown.sourceHeight == result.image.sourceHeight;
         overviewRaster.reset();
-        canvas.valid = false;
         shown = std::move(result.image);
         animated = result.animated;
         shownStamp = animated ? std::nullopt : result.stamp;
         if (first) updateScaleTip();
         clampPan();
         RECT view = viewport();
-        InvalidateRect(window, &view, FALSE);
+        const double z = zoom();
+        if (sameAnimation && canvas.valid && canvas.size.cx == view.right && canvas.size.cy == view.bottom &&
+            canvas.background == canvasColor() && canvas.zoom == z && canvas.panX == offsetX && canvas.panY == offsetY) {
+            // The margins remain valid, including across coalesced frame notifications.
+            const double w = shown.sourceWidth * z, h = shown.sourceHeight * z;
+            const double x = (view.right - w) / 2 + offsetX, y = (view.bottom - h) / 2 + offsetY;
+            canvas.frameDamage = {LONG(std::max(0.0, std::floor(x))), LONG(std::max(0.0, std::floor(y))),
+                LONG(std::min(double(view.right), std::ceil(x+w))), LONG(std::min(double(view.bottom), std::ceil(y+h)))};
+            InvalidateRect(window, &canvas.frameDamage, FALSE);
+        } else {
+            canvas.valid = false;
+            InvalidateRect(window, &view, FALSE);
+        }
         if (first) {
             scheduleSlide();
             if (!animated) SetTimer(window, detailTimer, 150, nullptr);
         }
+        pausedFrameDelay = 0;
+        advancePending = false;
         if (animated) {
             const UINT delay = std::clamp(shown.delayMs, 10U, 600000U);
-            deadline = GetTickCount64() + delay;
-            SetTimer(window, frameTimer, delay, nullptr);
-            auto next = request;
-            next.advance = true;
-            active->queue.submit(std::move(next));
+            if (minimized) pausedFrameDelay = delay;
+            else scheduleAnimation(delay);
         }
     }
     void frameReady() {
         auto result = active->queue.collect();
         if (!result) return;
+        advancePending = false;
         if (holdSlideSurface) {
             holdSlideSurface = false;
             SetWindowTextW(window, (fs::path(path).filename().wstring() + L" | IV-Lite").c_str());
@@ -1039,7 +1122,7 @@ class Viewer {
             error = std::move(result->error);
             if (!hasImage()) scheduleSlide();
             InvalidateRect(window, nullptr, FALSE);
-        } else if (deadline && GetTickCount64() < deadline) {
+        } else if ((animated && minimized) || (deadline && GetTickCount64() < deadline)) {
             upcoming = std::move(*result);
         } else {
             KillTimer(window, frameTimer);
@@ -1211,8 +1294,17 @@ class Viewer {
         case WM_SIZE:
             dropNeighbors();
             KillTimer(window, prefetchTimer);
-            if (wp != SIZE_MINIMIZED) SetTimer(window, prefetchTimer, 120, nullptr);
-            if (wp != SIZE_MINIMIZED) {
+            minimized = wp == SIZE_MINIMIZED;
+            if (minimized) {
+                if (animated && !pausedFrameDelay) {
+                    const auto now = GetTickCount64();
+                    pausedFrameDelay = deadline > now ? UINT(deadline - now) : 1;
+                    deadline = 0;
+                    KillTimer(window, frameTimer);
+                }
+            } else {
+                if (animated && pausedFrameDelay) scheduleAnimation(std::exchange(pausedFrameDelay, 0u));
+                SetTimer(window, prefetchTimer, 120, nullptr);
                 layout();
                 InvalidateRect(window, nullptr, FALSE);
                 if (trackWindowState && !fullscreen && (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED))
@@ -1308,7 +1400,8 @@ class Viewer {
         case frameMessage: frameReady(); return 0;
         case prefetchMessage:
             if (!pendingPath.empty() && (!pendingSlide || (!settingsOpen && !choosingFile)) && !IsIconic(window))
-                load(pendingPath, pendingSlide, true);
+                load(pendingPath, pendingSlide, pendingNavigation, true);
+            else if (pendingPath.empty()) prepareNeighbors();
             return 0;
         case folderMessage:
             if (auto items = scan.collect()) {
@@ -1325,6 +1418,7 @@ class Viewer {
                 return 0;
             }
             if (wp == frameTimer) {
+                if (minimized || (deadline && GetTickCount64() < deadline)) return 0;
                 KillTimer(window, frameTimer);
                 if (upcoming) {
                     auto next = std::move(*upcoming);
@@ -1337,12 +1431,12 @@ class Viewer {
                 if (playing && !settingsOpen && !choosingFile && pendingPath.empty()) navigate(1, true);
             } else if (wp == prefetchTimer) {
                 KillTimer(window, prefetchTimer);
-                if (!pendingPath.empty()) load(pendingPath, pendingSlide, true);
+                if (!pendingPath.empty()) load(pendingPath, pendingSlide, pendingNavigation, true);
                 else prepareNeighbors();
             } else if (wp == cacheTrimTimer) {
                 if (!neighborBudget.withinBudget(iv::availableCacheMemory())) {
                     dropNeighbors();
-                    if (!pendingPath.empty()) load(pendingPath, pendingSlide, true);
+                    if (!pendingPath.empty()) load(pendingPath, pendingSlide, pendingNavigation, true);
                 }
             } else if (wp == detailTimer) {
                 KillTimer(window, detailTimer);
