@@ -21,7 +21,7 @@ constexpr wchar_t progId[] = L"IV-Lite.Image";
 constexpr wchar_t appClass[] = L"Software\\Classes\\Applications\\IV-Lite.exe";
 constexpr unsigned intervalId = 401, themeId = 402, fullscreenId = 403, defaultsId = 404, formatId = 420;
 constexpr unsigned intervalLabel = 451, themeLabel = 452, formatLabel = 453, formatHint = 454;
-constexpr unsigned updateId = 405, updateStatusId = 455;
+constexpr unsigned updateId = 405, followFolderSortId = 406, updateStatusId = 455;
 constexpr int dialogWidth = 436, dialogHeight = 398;
 constexpr std::array<unsigned, 6> intervals{1, 2, 3, 5, 10, 30};
 constexpr std::array<const wchar_t*, 3> themes{L"跟随系统", L"浅色", L"深色"};
@@ -158,6 +158,7 @@ class SettingsWindow {
             !add(themeLabel, L"STATIC", L"界面颜色", SS_LEFT) ||
             !add(themeId, L"COMBOBOX", L"", combo) ||
             !add(fullscreenId, L"BUTTON", L"全屏播放幻灯片", check) ||
+            !add(followFolderSortId, L"BUTTON", L"遵守文件夹排序规则", check) ||
             !add(formatLabel, L"STATIC", L"默认打开的格式", SS_LEFT) ||
             !add(formatHint, L"STATIC", L"勾选要关联的格式，再到 Windows 设置确认默认应用。", SS_LEFT))
             return false;
@@ -184,6 +185,7 @@ class SettingsWindow {
         SendMessageW(item(intervalId), CB_SETCURSEL, current, 0);
         SendMessageW(item(themeId), CB_SETCURSEL, std::min(settings.theme, 2u), 0);
         CheckDlgButton(window, fullscreenId, settings.fullscreenSlideshow ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, followFolderSortId, settings.followFolderSort ? BST_CHECKED : BST_UNCHECKED);
         return true;
     }
 
@@ -207,7 +209,8 @@ class SettingsWindow {
         // Classic checkboxes honor WM_CTLCOLORSTATIC text colors on dark backgrounds.
         for (auto child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
             int id = GetDlgCtrlID(child);
-            if (id == fullscreenId || (id >= int(formatId) && id < int(formatId + extensions.size())))
+            if (id == fullscreenId || id == followFolderSortId ||
+                (id >= int(formatId) && id < int(formatId + extensions.size())))
                 SetWindowTheme(child, dark ? L"" : nullptr, dark ? L"" : nullptr);
         }
         BOOL darkTitle = dark;
@@ -250,7 +253,8 @@ class SettingsWindow {
         };
         place(intervalLabel, 18, 16, column, 23); place(intervalId, 18, 39, column, 185);
         place(themeLabel, 26 + column, 16, column, 23); place(themeId, 26 + column, 39, column, 150);
-        place(fullscreenId, 18, 78, width - 36, 24);
+        place(fullscreenId, 18, 78, column, 24);
+        place(followFolderSortId, 26 + column, 78, column, 24);
         place(formatLabel, 18, 122, width - 36, 24);
         place(formatHint, 18, 150, width - 36, 38);
         for (unsigned i = 0; i < extensions.size(); ++i)
@@ -280,7 +284,7 @@ class SettingsWindow {
         }
         const int interval = selection(intervalId), theme = selection(themeId);
         if (interval < 0 || interval >= int(intervals.size()) || theme < 0 || theme >= int(themes.size())) return;
-        settings = {intervals[interval], static_cast<unsigned>(theme), checked(fullscreenId)};
+        settings = {intervals[interval], static_cast<unsigned>(theme), checked(fullscreenId), checked(followFolderSortId)};
         committed = true;
         launchDefaults = openDefaults;
         DestroyWindow(window);

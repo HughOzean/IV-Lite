@@ -8,13 +8,15 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 
 | 操作 | 效果 |
 | --- | --- |
-| ← / →，或鼠标后退 / 前进侧键 | 按文件名自然顺序切换同文件夹图片，首尾循环 |
+| ← / →，或鼠标后退 / 前进侧键 | 切换同文件夹图片，默认跟随资源管理器排序，首尾循环 |
 | 滚轮 | 以鼠标位置为中心缩放，最高放大到原图的 3 倍 |
 | ↑ | 100% 显示，拖动可查看其他区域 |
 | “实际大小”按钮 | 在 100% 和适应窗口之间切换 |
 | ↓ | 等比适应窗口，完整显示图片 |
 | 播放 / 暂停 | 按设定的停留时间切换图片 |
-| 设置 | 设置停留时间、全屏幻灯片、界面颜色和文件关联 |
+| 设置 | 设置停留时间、全屏幻灯片、文件夹排序、界面颜色和文件关联 |
+
+「遵守文件夹排序规则」默认开启。上一张、下一张和幻灯片会按 Windows 文件资源管理器中该文件夹的显示顺序切换。更改排序后，切回查看器即可刷新顺序。未显示的图片按文件名自然顺序排在末尾。关闭此选项、找不到对应的文件夹窗口或无法读取顺序时，使用文件名自然排序。
 
 打开静态图和动态图时，能完整放进显示区域的图片按 100% 显示；宽或高超出显示区域时，等比缩小至整张可见。想把小图放大到适应窗口，可按 ↓，也可用滚轮逐步缩放。再次启动时会恢复上次窗口的最大化或普通状态。设置保存在当前 Windows 用户下，默认停留 3 秒、跟随系统主题，并在窗口内播放幻灯片。勾选「全屏幻灯片」后，播放时使用当前显示器，按 Esc 或空格停止并恢复原窗口。
 
@@ -38,7 +40,7 @@ Windows x64 的原生图片查看器。运行下载的 IV-Lite.exe 安装到当�
 cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-release
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
-ISCC.exe /DAppVersion=1.4.1 installer/IV-Lite.iss
+ISCC.exe /DAppVersion=1.5.0 installer/IV-Lite.iss
 ```
 
 GitHub Actions 在 Windows 上构建安装包，实际安装后测试窗口、文件关联注册和卸载。版本标签通过测试后，工作流将安装包（IV-Lite.exe）、SHA-256 和第三方许可声明上传到 GitHub Releases，并部署下载页。

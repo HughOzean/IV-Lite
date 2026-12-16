@@ -14,6 +14,8 @@
 #include <shlwapi.h>
 
 #include "decoder.h"
+#include "explorer-view.h"
+#include "folder-order.h"
 #include "prefetch-budget.h"
 #include "settings.h"
 #include "updater.h"
@@ -238,7 +240,7 @@ class Viewer {
     Theme theme{Theme::system};
     int seconds{3};
     bool dark{}, playing{}, animated{}, dragging{};
-    bool fullscreenSlideshow{}, fullscreen{}, settingsOpen{}, choosingFile{};
+    bool fullscreenSlideshow{}, followFolderSort{}, fullscreen{}, settingsOpen{}, choosingFile{};
     bool trackWindowState{}, windowedMaximized{}, buttonSelectsFit{};
     WINDOWPLACEMENT beforeFullscreen{sizeof(WINDOWPLACEMENT)};
     LONG_PTR windowedStyle{};
@@ -259,17 +261,26 @@ class Viewer {
     bool minimized{}, advancePending{};
     std::wstring path, directory, error;
     std::vector<std::wstring> files;
+    iv::FolderOrder folderOrder;
     bool scanning{};
     int deferredSteps{};
     DecodeJob request;
     iv::PrefetchBudget neighborBudget;
-    DecodeLane lanes[3]; // At most one foreground reader and two natural-order neighbors.
+    DecodeLane lanes[3]; // At most one foreground reader and two neighbors.
     DecodeLane* active = &lanes[0];
     std::optional<FileStamp> shownStamp;
     std::wstring pendingPath;
     bool pendingSlide{}, pendingNavigation{}, holdSlideSurface{}, trimTimerArmed{};
     int lastDirection{1};
-    Mailbox<std::wstring, std::vector<std::wstring>> scan;
+    struct ScanJob {
+        std::wstring directory;
+        bool followFolderSort{};
+    };
+    struct ScanResult {
+        std::vector<std::wstring> files;
+        iv::FolderOrder order;
+    };
+    Mailbox<ScanJob, ScanResult> scan;
     std::thread scannerThread;
     static constexpr const wchar_t* className = L"IVLiteViewer";
 
@@ -393,14 +404,20 @@ class Viewer {
         }
         if (SUCCEEDED(hr)) CoUninitialize();
     }
+    void refreshFolder() {
+        if (directory.empty()) return;
+        scan.submit({directory, followFolderSort});
+        scanning = true;
+    }
     void scanLoop() {
-        std::wstring dir;
+        ScanJob job;
         uint64_t ticket{};
-        while (scan.take(dir, ticket)) {
-            std::vector<std::wstring> list;
+        while (scan.take(job, ticket)) {
+            ScanResult result;
+            auto& list = result.files;
             try {
                 std::error_code ec;
-                fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+                fs::directory_iterator it(job.directory, fs::directory_options::skip_permission_denied, ec), end;
                 for (; !ec && it != end && scan.current(ticket); it.increment(ec)) {
                     std::error_code attrError;
                     if (accepts(it->path()) && it->is_regular_file(attrError)) list.push_back(it->path().filename().wstring());
@@ -413,7 +430,17 @@ class Viewer {
             } catch (const std::exception&) {
                 // The selected image remains usable if its directory becomes inaccessible.
             }
-            scan.deliver(ticket, std::move(list), window, folderMessage);
+            if (job.followFolderSort && list.size() > 1 && scan.current(ticket) &&
+                SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+                try {
+                    auto view = iv::explorerView(job.directory, [&] { return scan.current(ticket); });
+                    if (scan.current(ticket)) result.order = iv::FolderOrder(list, view);
+                } catch (const std::exception&) {
+                    // An unavailable Explorer view must not prevent ordinary navigation.
+                }
+                CoUninitialize();
+            }
+            scan.deliver(ticket, std::move(result), window, folderMessage);
         }
     }
 
@@ -884,12 +911,12 @@ class Viewer {
         request = std::move(target);
         path = request.path;
         auto parent = absolute.parent_path().wstring();
-        if (directory != parent) {
+        if (directory != parent || (!navigating && followFolderSort)) {
             directory = std::move(parent);
             files.clear();
-            scanning = true;
+            folderOrder = {};
             deferredSteps = 0;
-            scan.submit(directory);
+            refreshFolder();
         }
         if (!holdSlideSurface) SetWindowTextW(window, (absolute.filename().wstring() + L" | IV-Lite").c_str());
         KillTimer(window, frameTimer);
@@ -944,10 +971,8 @@ class Viewer {
             if (*candidate == name) { it = candidate; break; }
             if (it == files.end() && _wcsicmp(candidate->c_str(), name.c_str()) == 0) it = candidate;
         }
-        auto count = static_cast<std::ptrdiff_t>(files.size());
-        auto index = (it == files.end() ? (steps > 0 ? -1 : 0) : (it - files.begin()));
-        index = ((index + steps) % count + count) % count;
-        return (fs::path(directory) / files[static_cast<size_t>(index)]).wstring();
+        const auto current = static_cast<size_t>(it - files.begin());
+        return (fs::path(directory) / files[folderOrder.adjacent(current, steps, files.size())]).wstring();
     }
     void navigate(int steps, bool slideTransition = false) {
         if (scanning) {
@@ -1213,7 +1238,8 @@ class Viewer {
         if (pendingSlide) pendingPath.clear();
         if (pendingPath.empty()) dropNeighbors();
         KillTimer(window, slideTimer);
-        iv::Settings values{static_cast<unsigned>(seconds), static_cast<unsigned>(theme), fullscreenSlideshow};
+        iv::Settings values{static_cast<unsigned>(seconds), static_cast<unsigned>(theme),
+                            fullscreenSlideshow, followFolderSort};
         if (iv::showSettings(window, values, [this](HWND dialog) { checkManually(dialog); })) {
             seconds = static_cast<int>(values.intervalSeconds);
             theme = static_cast<Theme>(values.theme);
@@ -1221,6 +1247,11 @@ class Viewer {
             writeSetting(L"Interval", seconds);
             writeSetting(L"Theme", static_cast<DWORD>(theme));
             writeSetting(L"FullscreenSlideshow", fullscreenSlideshow);
+            writeSetting(L"FollowFolderSort", values.followFolderSort);
+            if (followFolderSort != values.followFolderSort) {
+                followFolderSort = values.followFolderSort;
+                refreshFolder();
+            }
             applyTheme();
             updateFullscreen();
         }
@@ -1250,6 +1281,7 @@ class Viewer {
             auto savedInterval = static_cast<int>(readSetting(L"Interval", 3));
             seconds = std::find(intervals.begin(), intervals.end(), savedInterval) == intervals.end() ? 3 : savedInterval;
             fullscreenSlideshow = readSetting(L"FullscreenSlideshow", 0) != 0;
+            followFolderSort = readSetting(L"FollowFolderSort", iv::Settings{}.followFolderSort) != 0;
             createControls();
             updateFonts();
             applyTheme();
@@ -1393,6 +1425,10 @@ class Viewer {
             if (length) { file.resize(length); setPlaying(false); load(file); }
             return 0;
         }
+        case WM_ACTIVATEAPP:
+            // Pick up sorting changes when returning from Explorer.
+            if (wp && followFolderSort) refreshFolder();
+            break;
         case WM_ACTIVATE:
             if (LOWORD(wp) != WA_INACTIVE && pendingUpdatePrompt) PostMessageW(window, updateMessage, 0, 0);
             break;
@@ -1405,7 +1441,8 @@ class Viewer {
             return 0;
         case folderMessage:
             if (auto items = scan.collect()) {
-                files = std::move(*items);
+                files = std::move(items->files);
+                folderOrder = std::move(items->order);
                 scanning = false;
                 if (deferredSteps) navigate(std::exchange(deferredSteps, 0));
                 else prepareNeighbors();

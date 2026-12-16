@@ -477,7 +477,7 @@ try {
     Wait-RedWidth 32 'final frame after 42 queued navigation keys'
     $settings = [IvWindowCheck]::Find($process.Id, 'IVLiteSettings')
     if ([IvWindowCheck]::Text($settings) -ne '设置 | IV-Lite') { throw 'Unexpected settings title' }
-    foreach ($id in @(401,402,403,404,405,455) + (420..434)) {
+    foreach ($id in @(401,402,403,404,405,406,455) + (420..434)) {
         if ([IvWindowCheck]::GetDlgItem($settings, $id) -eq [IntPtr]::Zero) { throw "Missing settings control $id" }
     }
     Wait-For 'automatic check initiated without opening the updates control' {
@@ -488,11 +488,15 @@ try {
         [IvWindowCheck]::Text([IvWindowCheck]::GetDlgItem($settings, 455)) -match '已是最新'
     } 40000
     $fullscreen = [IvWindowCheck]::GetDlgItem($settings, 403)
+    $folderSort = [IvWindowCheck]::GetDlgItem($settings, 406)
+    if ([IvWindowCheck]::ControlMessage($folderSort, 0xF0, 0) -ne 1) { throw 'Folder sorting must default to on' }
+    [IvWindowCheck]::Post($folderSort, 0xF5, 0)
     $jfif = [IvWindowCheck]::GetDlgItem($settings, 422)
     if ([IvWindowCheck]::ControlMessage($jfif, 0xF0, 0) -ne 1) { throw 'JFIF missing from default registration' }
     [IvWindowCheck]::Post($jfif, 0xF5, 0)
     [IvWindowCheck]::Post($fullscreen, 0xF5, 0)
     Wait-For 'edited checkbox states' {
+        [IvWindowCheck]::ControlMessage($folderSort, 0xF0, 0) -eq 0 -and
         [IvWindowCheck]::ControlMessage($jfif, 0xF0, 0) -eq 0 -and [IvWindowCheck]::ControlMessage($fullscreen, 0xF0, 0) -eq 1
     }
     if ([IvWindowCheck]::ControlMessage([IvWindowCheck]::GetDlgItem($settings, 401), 0x14E, 0) -ne 0) { throw 'Cannot select 1 second' }
@@ -502,8 +506,15 @@ try {
     Wait-For 'owner applied the saved preferences' {
         $prefs = Get-ItemProperty 'HKCU:\Software\IV-Lite'
         $prefs.PSObject.Properties['Interval'] -and $prefs.Interval -eq 1 -and
+            $prefs.PSObject.Properties['FollowFolderSort'] -and $prefs.FollowFolderSort -eq 0 -and
             $prefs.PSObject.Properties['FullscreenSlideshow'] -and $prefs.FullscreenSlideshow -eq 1
     }
+
+    # Disabling folder sorting takes effect without reopening the image.
+    Click-Control 204
+    Wait-Title '11.jpg'
+    Click-Control 202
+    Wait-Title '10.avif'
 
     $windowedBounds = [IvWindowCheck]::Bounds($window)
     Click-Control 203
@@ -517,9 +528,13 @@ try {
     Wait-For 'reopened settings' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -ne [IntPtr]::Zero }
     $settings = [IvWindowCheck]::Find($process.Id, 'IVLiteSettings')
     if ([IvWindowCheck]::ControlMessage([IvWindowCheck]::GetDlgItem($settings,422),0xF0,0) -ne 0) { throw 'Unchecked association did not persist' }
+    $folderSort = [IvWindowCheck]::GetDlgItem($settings, 406)
+    if ([IvWindowCheck]::ControlMessage($folderSort, 0xF0, 0) -ne 0) { throw 'Folder sorting did not persist' }
+    [IvWindowCheck]::Post($folderSort, 0xF5, 0)
     [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings,422),0xF5,0)
     [IvWindowCheck]::Post([IvWindowCheck]::GetDlgItem($settings,2),0xF5,0) # Cancel must discard edits
     Wait-For 'settings cancellation' { [IvWindowCheck]::Find($process.Id, 'IVLiteSettings') -eq [IntPtr]::Zero }
+    if ((Get-ItemProperty 'HKCU:\Software\IV-Lite').FollowFolderSort -ne 0) { throw 'Cancel changed folder sorting' }
 
     $process.Refresh()
     Write-Host ('Startup to title: {0} ms. Startup to first sampled JPEG preview: {1} ms. Peak working set: {2:N1} MiB.' -f
