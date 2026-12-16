@@ -1,9 +1,10 @@
 #include "explorer-view.h"
 
 #include <windows.h>
-#include <exdisp.h>
+#include <ole2.h> // WIN32_LEAN_AND_MEAN omits the COM declarations required by exdisp.h.
 #include <shlguid.h>
 #include <shlobj.h>
+#include <exdisp.h>
 #include <shlwapi.h>
 #include <wrl/client.h>
 #include <memory>
@@ -17,11 +18,13 @@ bool showsDirectory(IFolderView* view, const std::wstring& directory) {
     PIDLIST_ABSOLUTE id{};
     if (FAILED(view->GetFolder(IID_PPV_ARGS(&folder))) ||
         FAILED(folder->GetCurFolder(&id)) || !id) return false;
-    std::unique_ptr<ITEMIDLIST, decltype(&CoTaskMemFree)> owner(id, CoTaskMemFree);
     PWSTR path{};
-    if (FAILED(SHGetNameFromIDList(id, SIGDN_FILESYSPATH, &path))) return false;
-    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(path, CoTaskMemFree);
-    return CompareStringOrdinal(directory.c_str(), -1, path, -1, TRUE) == CSTR_EQUAL;
+    const auto hr = SHGetNameFromIDList(id, SIGDN_FILESYSPATH, &path);
+    CoTaskMemFree(id);
+    if (FAILED(hr) || !path) return false;
+    const auto match = CompareStringOrdinal(directory.c_str(), -1, path, -1, TRUE) == CSTR_EQUAL;
+    CoTaskMemFree(path);
+    return match;
 }
 
 std::vector<std::wstring> readView(IFolderView* view, const std::function<bool()>& current) {
